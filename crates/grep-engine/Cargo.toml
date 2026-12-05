@@ -5,4 +5,5 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+regex = "1.13.2"
 tempfile = "3.27.0"
