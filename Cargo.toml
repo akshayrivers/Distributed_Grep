@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/protocol",
+    "crates/grep-engine",
+    "crates/coordinator",
+    "crates/worker",
+]

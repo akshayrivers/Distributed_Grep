@@ -1,0 +1,8 @@
+[package]
+name = "grep-engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+tempfile = "3.27.0"
