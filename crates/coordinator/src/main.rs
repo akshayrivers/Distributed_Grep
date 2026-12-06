@@ -103,6 +103,47 @@ async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: Sha
                 return;
             }
 
+            WorkerMessage::TaskCompleted {
+                task_id,
+                worker_id: completed_by,
+                attempt_id,
+                output_location,
+            } if completed_by == worker_id => {
+                let completed = {
+                    let mut registry = registry.lock().unwrap();
+                    registry.complete_task(task_id, attempt_id, &worker_id)
+                };
+
+                if completed {
+                    println!("Task {task_id} completed by {worker_id}. Output: {output_location}");
+                } else {
+                    println!("Rejected stale or invalid completion for task {task_id}");
+                }
+            }
+
+            WorkerMessage::TaskFailed {
+                task_id,
+                worker_id: failed_by,
+                attempt_id,
+                reason,
+            } if failed_by == worker_id => {
+                let result = {
+                    let mut registry = registry.lock().unwrap();
+                    registry.fail_task(task_id, attempt_id, &worker_id)
+                };
+
+                match result {
+                    Ok(true) => {
+                        println!("Task {task_id} failed: {reason}. Requeued.");
+                    }
+                    Ok(false) => {
+                        println!("Rejected stale failure report for task {task_id}");
+                    }
+                    Err(error) => {
+                        eprintln!("Could not requeue task {task_id}: {error:?}");
+                    }
+                }
+            }
             _ => {
                 eprintln!("{worker_id}: unexpected message");
                 return;
