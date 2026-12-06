@@ -149,7 +149,7 @@ mod tests {
 #[cfg(test)]
 mod framing_tests {
     use super::*;
-    use tokio::io::{duplex, BufReader};
+    use tokio::io::{BufReader, duplex};
 
     #[tokio::test]
     async fn message_round_trip() {
@@ -160,8 +160,7 @@ mod framing_tests {
 
         write_message(&mut tx, &original).await.unwrap();
 
-        let received: Option<WorkerMessage> =
-            read_message(&mut reader).await.unwrap();
+        let received: Option<WorkerMessage> = read_message(&mut reader).await.unwrap();
 
         assert_eq!(received, Some(original));
     }
@@ -173,8 +172,7 @@ mod framing_tests {
 
         let mut reader = BufReader::new(rx);
 
-        let received: Option<WorkerMessage> =
-            read_message(&mut reader).await.unwrap();
+        let received: Option<WorkerMessage> = read_message(&mut reader).await.unwrap();
 
         assert_eq!(received, None);
     }

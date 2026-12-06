@@ -1,3 +1,159 @@
-fn main() {
-    println!("Coordinator initialized");
+use protocol::{CoordinatorMessage, Task, WorkerMessage};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use tokio::{
+    io::BufReader,
+    net::{TcpListener, TcpStream},
+};
+
+use coordinator::Registry;
+
+type SharedRegistry = Arc<Mutex<Registry>>;
+
+async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: SharedRegistry) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // Registration handshake
+    let message: Option<WorkerMessage> = match protocol::read_message(&mut reader).await {
+        Ok(message) => message,
+        Err(error) => {
+            eprintln!("Registration read failed: {error}");
+            return;
+        }
+    };
+
+    let worker_id = match message {
+        Some(WorkerMessage::RegisterWorker) => {
+            let id = next_id.fetch_add(1, Ordering::Relaxed);
+            let worker_id = format!("worker-{id}");
+
+            println!("{worker_id} registered");
+
+            let response = CoordinatorMessage::RegisterAccepted {
+                worker_id: worker_id.clone(),
+            };
+
+            if let Err(error) = protocol::write_message(&mut write_half, &response).await {
+                eprintln!("Registration response failed: {error}");
+                return;
+            }
+
+            worker_id
+        }
+        None => {
+            eprintln!("Worker disconnected before registration");
+            return;
+        }
+        _ => {
+            eprintln!("Unexpected registration message");
+            return;
+        }
+    };
+
+    // Handle subsequent worker messages
+    loop {
+        let message: WorkerMessage = match protocol::read_message(&mut reader).await {
+            Ok(Some(message)) => message,
+            Ok(None) => {
+                println!("{worker_id} disconnected");
+                return;
+            }
+            Err(error) => {
+                eprintln!("{worker_id}: read error: {error}");
+                return;
+            }
+        };
+
+        match message {
+            WorkerMessage::RequestTask {
+                worker_id: requested_by,
+            } if requested_by == worker_id => {
+                let result = {
+                    let mut registry = registry.lock().unwrap();
+                    registry.assign_task(&worker_id)
+                };
+
+                let response = match result {
+                    Ok(Some(task)) => {
+                        println!("Assigned task {} to {}", task.task_id, worker_id);
+
+                        CoordinatorMessage::TaskAssigned { task }
+                    }
+                    Ok(None) => {
+                        println!("No task available for {worker_id}");
+                        CoordinatorMessage::NoTaskAvailable
+                    }
+                    Err(error) => {
+                        eprintln!("Task assignment failed: {error:?}");
+                        CoordinatorMessage::NoTaskAvailable
+                    }
+                };
+
+                if let Err(error) = protocol::write_message(&mut write_half, &response).await {
+                    eprintln!("{worker_id}: response failed: {error}");
+                    return;
+                }
+            }
+
+            WorkerMessage::RequestTask { .. } => {
+                eprintln!("{worker_id}: worker ID mismatch");
+                return;
+            }
+
+            _ => {
+                eprintln!("{worker_id}: unexpected message");
+                return;
+            }
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let mut args = std::env::args().skip(1);
+
+    let pattern = args.next().unwrap_or_else(|| {
+        eprintln!("Usage: coordinator <pattern> <file1> [file2 ...]");
+        std::process::exit(1);
+    });
+
+    let files: Vec<String> = args.collect();
+
+    if files.is_empty() {
+        eprintln!("Provide at least one input file");
+        std::process::exit(1);
+    }
+
+    let mut registry = Registry::new();
+
+    registry
+        .add_task(Task {
+            task_id: 1,
+            attempt_id: 1,
+            files,
+            pattern,
+        })
+        .expect("Failed to add initial task");
+
+    let registry = Arc::new(Mutex::new(registry));
+    let next_id = Arc::new(AtomicU64::new(1));
+
+    let listener = TcpListener::bind("127.0.0.1:7878").await?;
+
+    println!("Coordinator listening on 127.0.0.1:7878");
+
+    loop {
+        let (stream, address) = listener.accept().await?;
+        println!("Connection from {address}");
+
+        let next_id = Arc::clone(&next_id);
+        let registry = Arc::clone(&registry);
+
+        tokio::spawn(async move {
+            handle_worker(stream, next_id, registry).await;
+        });
+    }
 }

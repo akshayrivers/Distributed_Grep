@@ -14,7 +14,7 @@ enum TaskState {
 }
 
 #[derive(Debug, PartialEq)]
-enum RegistryError {
+pub enum RegistryError {
     DuplicateTaskId,
     AttemptIdExhausted,
 }
@@ -26,19 +26,19 @@ struct TaskRecord {
     lease_expiry: Option<Instant>,
 }
 
-struct Registry {
+pub struct Registry {
     tasks: HashMap<u64, TaskRecord>,
 }
 
 impl Registry {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             tasks: HashMap::new(),
         }
     }
 
     // Add a task, rejecting duplicate IDs
-    fn add_task(&mut self, task: Task) -> Result<(), RegistryError> {
+    pub fn add_task(&mut self, task: Task) -> Result<(), RegistryError> {
         let task_id = task.task_id;
 
         if self.tasks.contains_key(&task_id) {
@@ -59,7 +59,7 @@ impl Registry {
     }
 
     // Assign the lowest-ID pending task
-    fn assign_task(&mut self, worker_id: &str) -> Result<Option<Task>, RegistryError> {
+    pub fn assign_task(&mut self, worker_id: &str) -> Result<Option<Task>, RegistryError> {
         let now = Instant::now();
 
         self.requeue_expired_tasks_at(now)?;
@@ -85,7 +85,7 @@ impl Registry {
     }
 
     // Complete a task only if the worker and attempt are valid
-    fn complete_task(&mut self, task_id: u64, attempt_id: u64, worker_id: &str) -> bool {
+    pub fn complete_task(&mut self, task_id: u64, attempt_id: u64, worker_id: &str) -> bool {
         if let Some(record) = self.tasks.get_mut(&task_id) {
             if record.state != TaskState::Running
                 || record.task.attempt_id != attempt_id
@@ -105,7 +105,7 @@ impl Registry {
     }
 
     // Requeue a failed task
-    fn fail_task(
+    pub fn fail_task(
         &mut self,
         task_id: u64,
         attempt_id: u64,
