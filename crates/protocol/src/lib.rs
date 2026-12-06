@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Task {
     pub task_id: u64,
@@ -33,6 +34,43 @@ pub enum CoordinatorMessage {
     Shutdown,
 }
 
+// JSON Framing
+// Sending one JSON message followed by a newline
+pub async fn write_message<W, T>(writer: &mut W, message: &T) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let mut data =
+        serde_json::to_vec(message).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    data.push(b'\n');
+
+    writer.write_all(&data).await?;
+    writer.flush().await?;
+
+    Ok(())
+}
+
+// Read one \n delimited JSON message
+// Returns None when when the connection closes
+pub async fn read_message<R, T>(reader: &mut R) -> io::Result<Option<T>>
+where
+    R: AsyncBufRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut line = String::new();
+
+    let bytes_read = reader.read_line(&mut line).await?;
+
+    if bytes_read == 0 {
+        return Ok(None);
+    }
+
+    let message =
+        serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    Ok(Some(message))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +143,39 @@ mod tests {
 
             assert_eq!(message, decoded);
         }
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+    use tokio::io::{duplex, BufReader};
+
+    #[tokio::test]
+    async fn message_round_trip() {
+        let (mut tx, rx) = duplex(1024);
+        let mut reader = BufReader::new(rx);
+
+        let original = WorkerMessage::RegisterWorker;
+
+        write_message(&mut tx, &original).await.unwrap();
+
+        let received: Option<WorkerMessage> =
+            read_message(&mut reader).await.unwrap();
+
+        assert_eq!(received, Some(original));
+    }
+
+    #[tokio::test]
+    async fn connection_close_returns_none() {
+        let (tx, rx) = duplex(1024);
+        drop(tx);
+
+        let mut reader = BufReader::new(rx);
+
+        let received: Option<WorkerMessage> =
+            read_message(&mut reader).await.unwrap();
+
+        assert_eq!(received, None);
     }
 }

@@ -138,6 +138,8 @@ dependencies = [
  "anyhow",
  "clap",
  "protocol",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -321,6 +323,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
