@@ -1,0 +1,12 @@
+[
+  {
+    "filename": "/Users/vinodakshat/Desktop/Distributed Grep/data/c.txt",
+    "line_number": 2,
+    "line": "error occurred"
+  },
+  {
+    "filename": "/Users/vinodakshat/Desktop/Distributed Grep/data/c.txt",
+    "line_number": 4,
+    "line": "another error"
+  }
+]

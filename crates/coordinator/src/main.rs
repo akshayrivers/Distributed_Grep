@@ -170,14 +170,16 @@ async fn main() -> std::io::Result<()> {
 
     let mut registry = Registry::new();
 
-    registry
-        .add_task(Task {
-            task_id: 1,
+    for (index, file) in files.into_iter().enumerate() {
+        let task = Task {
+            task_id: (index + 1) as u64,
             attempt_id: 1,
-            files,
-            pattern,
-        })
-        .expect("Failed to add initial task");
+            files: vec![file],
+            pattern: pattern.clone(),
+        };
+
+        registry.add_task(task).expect("Failed to add task");
+    }
 
     let registry = Arc::new(Mutex::new(registry));
     let next_id = Arc::new(AtomicU64::new(1));

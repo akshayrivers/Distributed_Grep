@@ -8,15 +8,5 @@
     "filename": "/Users/vinodakshat/Desktop/Distributed Grep/data/a.txt",
     "line_number": 4,
     "line": "another error"
-  },
-  {
-    "filename": "/Users/vinodakshat/Desktop/Distributed Grep/data/b.txt",
-    "line_number": 1,
-    "line": "system error"
-  },
-  {
-    "filename": "/Users/vinodakshat/Desktop/Distributed Grep/data/b.txt",
-    "line_number": 3,
-    "line": "error detected"
   }
 ]

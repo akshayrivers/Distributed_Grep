@@ -1,0 +1,4 @@
+hello world
+error occurred
+all good
+another error
