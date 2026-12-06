@@ -3,6 +3,7 @@ use protocol::{CoordinatorMessage, Task, WorkerMessage};
 use std::{
     error::Error,
     fs::{self, File},
+    time::Duration,
 };
 use tokio::{io::BufReader, net::TcpStream};
 
@@ -22,11 +23,15 @@ fn save_results(task: &Task, records: &[MatchRecord]) -> Result<String, Box<dyn 
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+    let delay_secs = std::env::var("WORKER_DELAY_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+
     let stream = TcpStream::connect("127.0.0.1:7878").await?;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    // Register worker
     protocol::write_message(&mut write_half, &WorkerMessage::RegisterWorker).await?;
 
     let response: Option<CoordinatorMessage> = protocol::read_message(&mut reader).await?;
@@ -42,7 +47,6 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    // Keep requesting tasks until none are available
     loop {
         protocol::write_message(
             &mut write_half,
@@ -55,22 +59,35 @@ async fn main() -> std::io::Result<()> {
         let response: Option<CoordinatorMessage> = protocol::read_message(&mut reader).await?;
 
         let task = match response {
-            Some(CoordinatorMessage::TaskAssigned { task }) => {
-                println!("Received task {}", task.task_id);
-                task
+            Some(CoordinatorMessage::TaskAssigned { task }) => task,
+
+            Some(CoordinatorMessage::Wait) => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
             }
-            Some(CoordinatorMessage::NoTaskAvailable) => {
-                println!("No more tasks available");
+
+            Some(CoordinatorMessage::JobFinished) => {
+                println!("All tasks completed. Shutting down.");
                 break;
             }
+
+            Some(CoordinatorMessage::Shutdown) => {
+                println!("Coordinator requested shutdown.");
+                break;
+            }
+
             _ => {
                 eprintln!("Unexpected coordinator response");
                 break;
             }
         };
 
-        // Execute task
         println!("Executing task {}", task.task_id);
+
+        if delay_secs > 0 {
+            println!("Delaying task {} for {delay_secs} seconds", task.task_id);
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        }
 
         let records = match search_files(&task.files, &task.pattern) {
             Ok(records) => records,
@@ -84,7 +101,7 @@ async fn main() -> std::io::Result<()> {
 
                 protocol::write_message(&mut write_half, &failure).await?;
                 eprintln!("Task failed: {error}");
-                break;
+                continue;
             }
         };
 
@@ -94,7 +111,6 @@ async fn main() -> std::io::Result<()> {
             records.len()
         );
 
-        // Save intermediate results
         let output_location = match save_results(&task, &records) {
             Ok(path) => path,
             Err(error) => {
@@ -107,13 +123,12 @@ async fn main() -> std::io::Result<()> {
 
                 protocol::write_message(&mut write_half, &failure).await?;
                 eprintln!("Could not save results: {error}");
-                break;
+                continue;
             }
         };
 
         println!("Saved results to {output_location}");
 
-        // Report completion
         let completion = WorkerMessage::TaskCompleted {
             task_id: task.task_id,
             worker_id: worker_id.clone(),
@@ -122,7 +137,6 @@ async fn main() -> std::io::Result<()> {
         };
 
         protocol::write_message(&mut write_half, &completion).await?;
-
         println!("Task {} completed", task.task_id);
     }
 

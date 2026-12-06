@@ -1,5 +1,5 @@
 use grep_engine::{MatchRecord, reduce_results};
-use protocol::{CoordinatorMessage, Task, WorkerMessage};
+use protocol::*;
 use std::fs::{self, File};
 use std::sync::{
     Arc, Mutex,
@@ -10,8 +10,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-use coordinator::Registry;
-
+use coordinator::{Registry, TaskPoll};
 type SharedRegistry = Arc<Mutex<Registry>>;
 
 fn aggregate_results(output_locations: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
@@ -96,38 +95,34 @@ async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: Sha
 
         match message {
             WorkerMessage::RequestTask {
-                worker_id: requested_by,
-            } if requested_by == worker_id => {
-                let result = {
-                    let mut registry = registry.lock().unwrap();
-                    registry.assign_task(&worker_id)
-                };
-
-                let response = match result {
-                    Ok(Some(task)) => {
-                        println!("Assigned task {} to {}", task.task_id, worker_id);
-
-                        CoordinatorMessage::TaskAssigned { task }
-                    }
-                    Ok(None) => {
-                        println!("No task available for {worker_id}");
-                        CoordinatorMessage::NoTaskAvailable
-                    }
-                    Err(error) => {
-                        eprintln!("Task assignment failed: {error:?}");
-                        CoordinatorMessage::NoTaskAvailable
-                    }
-                };
-
-                if let Err(error) = protocol::write_message(&mut write_half, &response).await {
-                    eprintln!("{worker_id}: response failed: {error}");
+                worker_id: request_worker_id,
+            } => {
+                if request_worker_id != worker_id {
+                    eprintln!("Worker ID mismatch");
                     return;
                 }
-            }
 
-            WorkerMessage::RequestTask { .. } => {
-                eprintln!("{worker_id}: worker ID mismatch");
-                return;
+                let response = {
+                    let mut registry = registry.lock().unwrap();
+
+                    match registry.poll_task(&worker_id) {
+                        Ok(TaskPoll::Assigned(task)) => {
+                            println!("Assigned task {} to {}", task.task_id, worker_id);
+                            CoordinatorMessage::TaskAssigned { task }
+                        }
+                        Ok(TaskPoll::Wait) => CoordinatorMessage::Wait,
+                        Ok(TaskPoll::Finished) => CoordinatorMessage::JobFinished,
+                        Err(error) => {
+                            eprintln!("Scheduling error: {error:?}");
+                            return;
+                        }
+                    }
+                };
+
+                if let Err(error) = write_message(&mut write_half, &response).await {
+                    eprintln!("Failed to send response: {error}");
+                    return;
+                }
             }
 
             WorkerMessage::TaskCompleted {

@@ -30,7 +30,8 @@ pub enum WorkerMessage {
 pub enum CoordinatorMessage {
     RegisterAccepted { worker_id: String },
     TaskAssigned { task: Task },
-    NoTaskAvailable,
+    Wait,
+    JobFinished,
     Shutdown,
 }
 
@@ -133,7 +134,8 @@ mod tests {
                 worker_id: "worker-1".into(),
             },
             CoordinatorMessage::TaskAssigned { task },
-            CoordinatorMessage::NoTaskAvailable,
+            CoordinatorMessage::Wait,
+            CoordinatorMessage::JobFinished,
             CoordinatorMessage::Shutdown,
         ];
 

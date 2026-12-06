@@ -13,6 +13,13 @@ enum TaskState {
     Done,
 }
 
+#[derive(Debug)]
+pub enum TaskPoll {
+    Assigned(Task),
+    Wait,
+    Finished,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum RegistryError {
     DuplicateTaskId,
@@ -198,6 +205,21 @@ impl Registry {
         outputs.sort_by_key(|(id, _)| *id);
 
         Some(outputs.into_iter().map(|(_, path)| path).collect())
+    }
+    pub fn poll_task(&mut self, worker_id: &str) -> Result<TaskPoll, RegistryError> {
+        if let Some(task) = self.assign_task(worker_id)? {
+            return Ok(TaskPoll::Assigned(task));
+        }
+
+        if self
+            .tasks
+            .values()
+            .all(|record| record.state == TaskState::Done)
+        {
+            return Ok(TaskPoll::Finished);
+        }
+
+        Ok(TaskPoll::Wait)
     }
 }
 
