@@ -12,10 +12,7 @@ pub struct MatchRecord {
 
 // Searching one file
 // NOTE: We are using Regex library and have not optimised these functions as of now
-pub fn search_file(
-    path: impl AsRef<Path>,
-    regex: &Regex,
-) -> io::Result<Vec<MatchRecord>> {
+pub fn search_file(path: impl AsRef<Path>, regex: &Regex) -> io::Result<Vec<MatchRecord>> {
     let contents = fs::read_to_string(&path)?;
     let filename = path.as_ref().display().to_string();
 
@@ -35,12 +32,8 @@ pub fn search_file(
 }
 
 // Search multiple files sequentially
-pub fn search_files<P: AsRef<Path>>(
-    paths: &[P],
-    pattern: &str,
-) -> io::Result<Vec<MatchRecord>> {
-    let regex = Regex::new(pattern)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+pub fn search_files<P: AsRef<Path>>(paths: &[P], pattern: &str) -> io::Result<Vec<MatchRecord>> {
+    let regex = Regex::new(pattern).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
     let mut results = Vec::new();
 
@@ -54,20 +47,14 @@ pub fn search_files<P: AsRef<Path>>(
 // NOTE: For now map and reduce are just local functions
 // TODO! : Refine the functions with other mechanisms
 // Map: execute search over one partition of files.
-pub fn map_task(
-    paths: &[PathBuf],
-    pattern: &str,
-) -> io::Result<Vec<MatchRecord>> {
+pub fn map_task(paths: &[PathBuf], pattern: &str) -> io::Result<Vec<MatchRecord>> {
     search_files(paths, pattern)
 }
 
 // Reduce: combine and deterministically sort partition results.
 // Sorting as it is suggested in the original paper (helps in searching and handling duplicates)
-pub fn reduce_results(
-    partitions: Vec<Vec<MatchRecord>>,
-) -> Vec<MatchRecord> {
-    let mut results: Vec<MatchRecord> =
-        partitions.into_iter().flatten().collect();
+pub fn reduce_results(partitions: Vec<Vec<MatchRecord>>) -> Vec<MatchRecord> {
+    let mut results: Vec<MatchRecord> = partitions.into_iter().flatten().collect();
 
     results.sort_by(|a, b| {
         a.filename
@@ -81,8 +68,8 @@ pub fn reduce_results(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
     use std::io::Write;
+    use tempfile::NamedTempFile;
 
     #[test]
     fn sequential_search_file() {

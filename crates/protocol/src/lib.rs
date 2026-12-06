@@ -1,43 +1,37 @@
-use serde::{Serialize,Deserialize};
-#[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
-pub struct Task{
-    pub task_id:u64,
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Task {
+    pub task_id: u64,
     pub attempt_id: u64,
     pub files: Vec<String>,
     pub pattern: String,
 }
-#[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
-pub enum WorkerMessage{
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum WorkerMessage {
     RegisterWorker,
-    RequestTask{
+    RequestTask {
         worker_id: String,
     },
-    TaskCompleted{
+    TaskCompleted {
         task_id: u64,
-        worker_id:String,
+        worker_id: String,
         attempt_id: u64,
         output_location: String,
     },
-    TaskFailed{
-        task_id:u64,
+    TaskFailed {
+        task_id: u64,
         worker_id: String,
         attempt_id: u64,
         reason: String,
     },
 }
-#[derive(Debug,Clone,Serialize,Deserialize,PartialEq)]
-pub enum CoordinatorMessage{
-    RegisterAccepted{
-        worker_id: String
-    },
-    TaskAssigned{
-        task: Task,
-    },
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum CoordinatorMessage {
+    RegisterAccepted { worker_id: String },
+    TaskAssigned { task: Task },
     NoTaskAvailable,
     Shutdown,
-} 
-
-
+}
 
 #[cfg(test)]
 mod tests {
@@ -81,8 +75,7 @@ mod tests {
 
         for message in messages {
             let json = serde_json::to_string(&message).unwrap();
-            let decoded: WorkerMessage =
-                serde_json::from_str(&json).unwrap();
+            let decoded: WorkerMessage = serde_json::from_str(&json).unwrap();
 
             assert_eq!(message, decoded);
         }
@@ -108,11 +101,9 @@ mod tests {
 
         for message in messages {
             let json = serde_json::to_string(&message).unwrap();
-            let decoded: CoordinatorMessage =
-                serde_json::from_str(&json).unwrap();
+            let decoded: CoordinatorMessage = serde_json::from_str(&json).unwrap();
 
             assert_eq!(message, decoded);
         }
     }
 }
-
