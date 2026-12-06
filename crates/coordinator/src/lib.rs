@@ -19,11 +19,12 @@ pub enum RegistryError {
     AttemptIdExhausted,
 }
 
-struct TaskRecord {
-    task: Task,
+pub struct TaskRecord {
+    pub task: Task,
     state: TaskState,
-    assigned_worker: Option<String>,
-    lease_expiry: Option<Instant>,
+    pub assigned_worker: Option<String>,
+    pub lease_expiry: Option<Instant>,
+    pub output_location: Option<String>,
 }
 
 pub struct Registry {
@@ -52,6 +53,7 @@ impl Registry {
                 state: TaskState::Pending,
                 assigned_worker: None,
                 lease_expiry: None,
+                output_location: None,
             },
         );
 
@@ -103,7 +105,31 @@ impl Registry {
 
         false
     }
+    pub fn complete_task_with_output(
+        &mut self,
+        task_id: u64,
+        attempt_id: u64,
+        worker_id: &str,
+        output_location: String,
+    ) -> bool {
+        let Some(record) = self.tasks.get_mut(&task_id) else {
+            return false;
+        };
 
+        if record.state != TaskState::Running
+            || record.task.attempt_id != attempt_id
+            || record.assigned_worker.as_deref() != Some(worker_id)
+        {
+            return false;
+        }
+
+        record.state = TaskState::Done;
+        record.assigned_worker = None;
+        record.lease_expiry = None;
+        record.output_location = Some(output_location);
+
+        true
+    }
     // Requeue a failed task
     pub fn fail_task(
         &mut self,
@@ -157,6 +183,21 @@ impl Registry {
         }
 
         Ok(())
+    }
+    pub fn aggregation_snapshot(&self) -> Option<Vec<String>> {
+        if self.tasks.is_empty() || self.tasks.values().any(|r| r.state != TaskState::Done) {
+            return None;
+        }
+
+        let mut outputs: Vec<_> = self
+            .tasks
+            .iter()
+            .map(|(id, record)| Some((*id, record.output_location.clone()?)))
+            .collect::<Option<Vec<_>>>()?;
+
+        outputs.sort_by_key(|(id, _)| *id);
+
+        Some(outputs.into_iter().map(|(_, path)| path).collect())
     }
 }
 

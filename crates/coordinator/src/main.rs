@@ -1,4 +1,6 @@
+use grep_engine::{MatchRecord, reduce_results};
 use protocol::{CoordinatorMessage, Task, WorkerMessage};
+use std::fs::{self, File};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -11,6 +13,31 @@ use tokio::{
 use coordinator::Registry;
 
 type SharedRegistry = Arc<Mutex<Registry>>;
+
+fn aggregate_results(output_locations: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut partitions: Vec<Vec<MatchRecord>> = Vec::new();
+
+    for location in output_locations {
+        let file = File::open(location)?;
+        let records: Vec<MatchRecord> = serde_json::from_reader(file)?;
+        partitions.push(records);
+    }
+
+    let results = reduce_results(partitions);
+
+    fs::create_dir_all("output")?;
+
+    let temp_path = "output/final.json.tmp";
+    let final_path = "output/final.json";
+
+    let json = serde_json::to_vec_pretty(&results)?;
+    fs::write(temp_path, json)?;
+    fs::rename(temp_path, final_path)?;
+
+    println!("Aggregation complete: {} matches", results.len());
+
+    Ok(())
+}
 
 async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: SharedRegistry) {
     let (read_half, mut write_half) = stream.into_split();
@@ -105,19 +132,34 @@ async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: Sha
 
             WorkerMessage::TaskCompleted {
                 task_id,
-                worker_id: completed_by,
+                worker_id: message_worker_id,
                 attempt_id,
                 output_location,
-            } if completed_by == worker_id => {
-                let completed = {
+            } => {
+                if message_worker_id != worker_id {
+                    eprintln!("Worker ID mismatch");
+                    return;
+                }
+
+                let snapshot = {
                     let mut registry = registry.lock().unwrap();
-                    registry.complete_task(task_id, attempt_id, &worker_id)
+
+                    if registry.complete_task_with_output(
+                        task_id,
+                        attempt_id,
+                        &worker_id,
+                        output_location,
+                    ) {
+                        registry.aggregation_snapshot()
+                    } else {
+                        None
+                    }
                 };
 
-                if completed {
-                    println!("Task {task_id} completed by {worker_id}. Output: {output_location}");
-                } else {
-                    println!("Rejected stale or invalid completion for task {task_id}");
+                if let Some(outputs) = snapshot {
+                    if let Err(error) = aggregate_results(outputs) {
+                        eprintln!("Aggregation failed: {error}");
+                    }
                 }
             }
 
