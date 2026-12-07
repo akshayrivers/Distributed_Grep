@@ -10,7 +10,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-use coordinator::{Registry, TaskPoll};
+use coordinator::{Registry, TaskPoll, TaskProgress};
 type SharedRegistry = Arc<Mutex<Registry>>;
 
 fn aggregate_results(output_locations: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
@@ -185,19 +185,33 @@ async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: Sha
                 task_id,
                 worker_id: message_worker_id,
                 attempt_id,
+                bytes_processed,
+                lines_processed,
+                matches_found,
             } => {
                 if message_worker_id != worker_id {
                     eprintln!("Heartbeat rejected: worker ID mismatch");
                     return;
                 }
 
-                let renewed = {
-                    let mut registry = registry.lock().unwrap();
-                    registry.renew_lease(task_id, attempt_id, &worker_id)
+                let progress = TaskProgress {
+                    bytes_processed,
+                    lines_processed,
+                    matches_found,
                 };
 
-                if renewed {
-                    println!("Heartbeat acknowledged for task {task_id}");
+                let accepted = {
+                    let mut registry = registry.lock().unwrap();
+                    registry.record_heartbeat(task_id, attempt_id, &worker_id, progress)
+                };
+
+                if accepted {
+                    println!(
+                        "Heartbeat acknowledged: task {task_id} | \
+                         bytes: {bytes_processed} | \
+                         lines: {lines_processed} | \
+                         matches: {matches_found}"
+                    );
                 } else {
                     println!("Heartbeat rejected for task {task_id}");
                 }

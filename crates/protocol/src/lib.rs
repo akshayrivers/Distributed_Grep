@@ -29,6 +29,9 @@ pub enum WorkerMessage {
         task_id: u64,
         worker_id: String,
         attempt_id: u64,
+        bytes_processed: u64,
+        lines_processed: u64,
+        matches_found: u64,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -119,6 +122,9 @@ mod tests {
                 task_id: 1,
                 worker_id: "worker-1".into(),
                 attempt_id: 2,
+                bytes_processed: 5,
+                lines_processed: 1,
+                matches_found: 1,
             },
         ];
 

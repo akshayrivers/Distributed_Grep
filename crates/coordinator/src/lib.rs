@@ -26,12 +26,20 @@ pub enum RegistryError {
     AttemptIdExhausted,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskProgress {
+    pub bytes_processed: u64,
+    pub lines_processed: u64,
+    pub matches_found: u64,
+}
+
 pub struct TaskRecord {
     pub task: Task,
     state: TaskState,
     pub assigned_worker: Option<String>,
     pub lease_expiry: Option<Instant>,
     pub output_location: Option<String>,
+    pub progress: TaskProgress,
 }
 
 pub struct Registry {
@@ -61,6 +69,7 @@ impl Registry {
                 assigned_worker: None,
                 lease_expiry: None,
                 output_location: None,
+                progress: TaskProgress::default(),
             },
         );
 
@@ -165,7 +174,41 @@ impl Registry {
 
         true
     }
+    pub fn record_heartbeat(
+        &mut self,
+        task_id: u64,
+        attempt_id: u64,
+        worker_id: &str,
+        progress: TaskProgress,
+    ) -> bool {
+        self.record_heartbeat_at(task_id, attempt_id, worker_id, progress, Instant::now())
+    }
 
+    fn record_heartbeat_at(
+        &mut self,
+        task_id: u64,
+        attempt_id: u64,
+        worker_id: &str,
+        progress: TaskProgress,
+        now: Instant,
+    ) -> bool {
+        let Some(record) = self.tasks.get_mut(&task_id) else {
+            return false;
+        };
+
+        if record.state != TaskState::Running
+            || record.task.attempt_id != attempt_id
+            || record.assigned_worker.as_deref() != Some(worker_id)
+            || record.lease_expiry.is_none_or(|expiry| expiry <= now)
+        {
+            return false;
+        }
+
+        record.progress = progress;
+        record.lease_expiry = Some(now + LEASE_DURATION);
+
+        true
+    }
     // Requeue a failed task
     pub fn fail_task(
         &mut self,
@@ -194,7 +237,7 @@ impl Registry {
         record.state = TaskState::Pending;
         record.assigned_worker = None;
         record.lease_expiry = None;
-
+        record.progress = TaskProgress::default();
         Ok(true)
     }
 
@@ -215,6 +258,7 @@ impl Registry {
                 record.state = TaskState::Pending;
                 record.assigned_worker = None;
                 record.lease_expiry = None;
+                record.progress = TaskProgress::default();
             }
         }
 
@@ -463,5 +507,69 @@ mod tests {
         let expired_time = Instant::now() + Duration::from_secs(11);
 
         assert!(!registry.renew_lease_at(1, 1, "worker-A", expired_time));
+    }
+    #[test]
+    fn valid_heartbeat_updates_progress() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        let task = registry.assign_task("worker-A").unwrap().unwrap();
+        let old_expiry = registry.tasks[&1].lease_expiry.unwrap();
+
+        let progress = TaskProgress {
+            bytes_processed: 1024,
+            lines_processed: 50,
+            matches_found: 5,
+        };
+
+        assert!(registry.record_heartbeat(task.task_id, task.attempt_id, "worker-A", progress,));
+
+        let record = &registry.tasks[&1];
+
+        assert_eq!(record.progress, progress);
+        assert!(record.lease_expiry.unwrap() > old_expiry);
+    }
+    #[test]
+    fn invalid_heartbeat_does_not_update_progress() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let progress = TaskProgress {
+            bytes_processed: 1024,
+            lines_processed: 50,
+            matches_found: 5,
+        };
+
+        assert!(!registry.record_heartbeat(1, 1, "worker-B", progress,));
+
+        assert_eq!(registry.tasks[&1].progress, TaskProgress::default());
+    }
+    #[test]
+    fn progress_resets_after_reassignment() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        let task = registry.assign_task("worker-A").unwrap().unwrap();
+
+        let progress = TaskProgress {
+            bytes_processed: 2048,
+            lines_processed: 100,
+            matches_found: 10,
+        };
+
+        assert!(registry.record_heartbeat(task.task_id, task.attempt_id, "worker-A", progress,));
+
+        assert!(
+            registry
+                .fail_task(task.task_id, task.attempt_id, "worker-A")
+                .unwrap()
+        );
+
+        let new_task = registry.assign_task("worker-B").unwrap().unwrap();
+
+        assert_eq!(new_task.attempt_id, 2);
+        assert_eq!(registry.tasks[&1].progress, TaskProgress::default());
     }
 }

@@ -1,10 +1,13 @@
-use grep_engine::{MatchRecord, search_files};
+use grep_engine::{MatchRecord, search_files_with_progress};
 use protocol::{CoordinatorMessage, Task, WorkerMessage};
 use std::{
     error::Error,
     fs::{self, File},
     io,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -16,6 +19,14 @@ use tokio::{
 };
 
 type SharedWriter = Arc<Mutex<OwnedWriteHalf>>;
+
+// Shared progress state for a worker task.
+#[derive(Default)]
+struct Progress {
+    bytes_processed: AtomicU64,
+    lines_processed: AtomicU64,
+    matches_found: AtomicU64,
+}
 
 fn save_results(task: &Task, records: &[MatchRecord]) -> Result<String, Box<dyn Error>> {
     fs::create_dir_all("output")?;
@@ -41,6 +52,7 @@ async fn send_heartbeats(
     worker_id: String,
     task_id: u64,
     attempt_id: u64,
+    progress: Arc<Progress>,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let mut interval = interval_at(
@@ -59,6 +71,9 @@ async fn send_heartbeats(
                     task_id,
                     worker_id: worker_id.clone(),
                     attempt_id,
+                    bytes_processed: progress.bytes_processed.load(Ordering::Relaxed),
+                    lines_processed: progress.lines_processed.load(Ordering::Relaxed),
+                    matches_found: progress.matches_found.load(Ordering::Relaxed),
                 };
 
                 send_message(&writer, &heartbeat).await?;
@@ -148,6 +163,9 @@ async fn main() -> io::Result<()> {
 
         println!("Executing task {}", task.task_id);
 
+        // Create shared progress state for this task.
+        let progress = Arc::new(Progress::default());
+
         // Start heartbeats for this task.
         let (stop_tx, stop_rx) = oneshot::channel();
 
@@ -156,6 +174,7 @@ async fn main() -> io::Result<()> {
             worker_id.clone(),
             task.task_id,
             task.attempt_id,
+            Arc::clone(&progress),
             stop_rx,
         ));
 
@@ -168,10 +187,23 @@ async fn main() -> io::Result<()> {
         // Run synchronous grep work outside the async runtime.
         let files = task.files.clone();
         let pattern = task.pattern.clone();
+        let search_progress = Arc::clone(&progress);
 
-        let search_result = tokio::task::spawn_blocking(move || search_files(&files, &pattern))
-            .await
-            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+        let search_result = tokio::task::spawn_blocking(move || {
+            search_files_with_progress(&files, &pattern, |bytes, lines, matches| {
+                search_progress
+                    .bytes_processed
+                    .store(bytes, Ordering::Relaxed);
+                search_progress
+                    .lines_processed
+                    .store(lines, Ordering::Relaxed);
+                search_progress
+                    .matches_found
+                    .store(matches, Ordering::Relaxed);
+            })
+        })
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
 
         let records = match search_result {
             Ok(records) => records,
