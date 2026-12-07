@@ -25,6 +25,11 @@ pub enum WorkerMessage {
         attempt_id: u64,
         reason: String,
     },
+    Heartbeat {
+        task_id: u64,
+        worker_id: String,
+        attempt_id: u64,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum CoordinatorMessage {
@@ -109,6 +114,11 @@ mod tests {
                 worker_id: "worker-1".into(),
                 attempt_id: 2,
                 reason: "File not found".into(),
+            },
+            WorkerMessage::Heartbeat {
+                task_id: 1,
+                worker_id: "worker-1".into(),
+                attempt_id: 2,
             },
         ];
 

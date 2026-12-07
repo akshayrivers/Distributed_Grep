@@ -3,9 +3,19 @@ use protocol::{CoordinatorMessage, Task, WorkerMessage};
 use std::{
     error::Error,
     fs::{self, File},
+    io,
+    sync::Arc,
     time::Duration,
 };
-use tokio::{io::BufReader, net::TcpStream};
+use tokio::{
+    io::BufReader,
+    net::{TcpStream, tcp::OwnedWriteHalf},
+    sync::{Mutex, oneshot},
+    task::JoinHandle,
+    time::{Instant, interval_at},
+};
+
+type SharedWriter = Arc<Mutex<OwnedWriteHalf>>;
 
 fn save_results(task: &Task, records: &[MatchRecord]) -> Result<String, Box<dyn Error>> {
     fs::create_dir_all("output")?;
@@ -21,18 +31,72 @@ fn save_results(task: &Task, records: &[MatchRecord]) -> Result<String, Box<dyn 
     Ok(path)
 }
 
+async fn send_message(writer: &SharedWriter, message: &WorkerMessage) -> io::Result<()> {
+    let mut writer = writer.lock().await;
+    protocol::write_message(&mut *writer, message).await
+}
+
+async fn send_heartbeats(
+    writer: SharedWriter,
+    worker_id: String,
+    task_id: u64,
+    attempt_id: u64,
+    mut stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    let mut interval = interval_at(
+        Instant::now() + Duration::from_secs(3),
+        Duration::from_secs(3),
+    );
+
+    loop {
+        tokio::select! {
+            _ = &mut stop => {
+                return Ok(());
+            }
+
+            _ = interval.tick() => {
+                let heartbeat = WorkerMessage::Heartbeat {
+                    task_id,
+                    worker_id: worker_id.clone(),
+                    attempt_id,
+                };
+
+                send_message(&writer, &heartbeat).await?;
+                println!("Heartbeat sent for task {task_id}");
+            }
+        }
+    }
+}
+
+async fn stop_heartbeats(
+    stop: oneshot::Sender<()>,
+    handle: JoinHandle<io::Result<()>>,
+) -> io::Result<()> {
+    let _ = stop.send(());
+
+    match handle.await {
+        Ok(result) => result,
+        Err(error) => Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("Heartbeat task failed: {error}"),
+        )),
+    }
+}
+
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
+async fn main() -> io::Result<()> {
     let delay_secs = std::env::var("WORKER_DELAY_SECS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
 
     let stream = TcpStream::connect("127.0.0.1:7878").await?;
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+    let (read_half, write_half) = stream.into_split();
 
-    protocol::write_message(&mut write_half, &WorkerMessage::RegisterWorker).await?;
+    let mut reader = BufReader::new(read_half);
+    let writer = Arc::new(Mutex::new(write_half));
+
+    send_message(&writer, &WorkerMessage::RegisterWorker).await?;
 
     let response: Option<CoordinatorMessage> = protocol::read_message(&mut reader).await?;
 
@@ -48,8 +112,8 @@ async fn main() -> std::io::Result<()> {
     };
 
     loop {
-        protocol::write_message(
-            &mut write_half,
+        send_message(
+            &writer,
             &WorkerMessage::RequestTask {
                 worker_id: worker_id.clone(),
             },
@@ -84,14 +148,36 @@ async fn main() -> std::io::Result<()> {
 
         println!("Executing task {}", task.task_id);
 
+        // Start heartbeats for this task.
+        let (stop_tx, stop_rx) = oneshot::channel();
+
+        let heartbeat_handle = tokio::spawn(send_heartbeats(
+            Arc::clone(&writer),
+            worker_id.clone(),
+            task.task_id,
+            task.attempt_id,
+            stop_rx,
+        ));
+
+        // Optional delay for failure-recovery experiments.
         if delay_secs > 0 {
             println!("Delaying task {} for {delay_secs} seconds", task.task_id);
             tokio::time::sleep(Duration::from_secs(delay_secs)).await;
         }
 
-        let records = match search_files(&task.files, &task.pattern) {
+        // Run synchronous grep work outside the async runtime.
+        let files = task.files.clone();
+        let pattern = task.pattern.clone();
+
+        let search_result = tokio::task::spawn_blocking(move || search_files(&files, &pattern))
+            .await
+            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+
+        let records = match search_result {
             Ok(records) => records,
             Err(error) => {
+                stop_heartbeats(stop_tx, heartbeat_handle).await?;
+
                 let failure = WorkerMessage::TaskFailed {
                     task_id: task.task_id,
                     worker_id: worker_id.clone(),
@@ -99,7 +185,7 @@ async fn main() -> std::io::Result<()> {
                     reason: error.to_string(),
                 };
 
-                protocol::write_message(&mut write_half, &failure).await?;
+                send_message(&writer, &failure).await?;
                 eprintln!("Task failed: {error}");
                 continue;
             }
@@ -114,6 +200,8 @@ async fn main() -> std::io::Result<()> {
         let output_location = match save_results(&task, &records) {
             Ok(path) => path,
             Err(error) => {
+                stop_heartbeats(stop_tx, heartbeat_handle).await?;
+
                 let failure = WorkerMessage::TaskFailed {
                     task_id: task.task_id,
                     worker_id: worker_id.clone(),
@@ -121,13 +209,16 @@ async fn main() -> std::io::Result<()> {
                     reason: error.to_string(),
                 };
 
-                protocol::write_message(&mut write_half, &failure).await?;
+                send_message(&writer, &failure).await?;
                 eprintln!("Could not save results: {error}");
                 continue;
             }
         };
 
         println!("Saved results to {output_location}");
+
+        // Stop heartbeats before reporting completion.
+        stop_heartbeats(stop_tx, heartbeat_handle).await?;
 
         let completion = WorkerMessage::TaskCompleted {
             task_id: task.task_id,
@@ -136,7 +227,7 @@ async fn main() -> std::io::Result<()> {
             output_location,
         };
 
-        protocol::write_message(&mut write_half, &completion).await?;
+        send_message(&writer, &completion).await?;
         println!("Task {} completed", task.task_id);
     }
 

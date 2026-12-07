@@ -181,6 +181,27 @@ async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: Sha
                     }
                 }
             }
+            WorkerMessage::Heartbeat {
+                task_id,
+                worker_id: message_worker_id,
+                attempt_id,
+            } => {
+                if message_worker_id != worker_id {
+                    eprintln!("Heartbeat rejected: worker ID mismatch");
+                    return;
+                }
+
+                let renewed = {
+                    let mut registry = registry.lock().unwrap();
+                    registry.renew_lease(task_id, attempt_id, &worker_id)
+                };
+
+                if renewed {
+                    println!("Heartbeat acknowledged for task {task_id}");
+                } else {
+                    println!("Heartbeat rejected for task {task_id}");
+                }
+            }
             _ => {
                 eprintln!("{worker_id}: unexpected message");
                 return;

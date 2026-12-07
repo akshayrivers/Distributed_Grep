@@ -137,6 +137,35 @@ impl Registry {
 
         true
     }
+
+    pub fn renew_lease(&mut self, task_id: u64, attempt_id: u64, worker_id: &str) -> bool {
+        self.renew_lease_at(task_id, attempt_id, worker_id, Instant::now())
+    }
+
+    fn renew_lease_at(
+        &mut self,
+        task_id: u64,
+        attempt_id: u64,
+        worker_id: &str,
+        now: Instant,
+    ) -> bool {
+        let Some(record) = self.tasks.get_mut(&task_id) else {
+            return false;
+        };
+
+        if record.state != TaskState::Running
+            || record.task.attempt_id != attempt_id
+            || record.assigned_worker.as_deref() != Some(worker_id)
+            || record.lease_expiry.is_none_or(|expiry| expiry <= now)
+        {
+            return false;
+        }
+
+        record.lease_expiry = Some(now + LEASE_DURATION);
+
+        true
+    }
+
     // Requeue a failed task
     pub fn fail_task(
         &mut self,
@@ -384,5 +413,55 @@ mod tests {
         );
 
         assert_eq!(registry.tasks[&1].state, TaskState::Running);
+    }
+
+    #[test]
+    fn valid_heartbeat_renews_lease() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        let task = registry.assign_task("worker-A").unwrap().unwrap();
+
+        let old_expiry = registry.tasks[&1].lease_expiry.unwrap();
+        let now = Instant::now();
+
+        assert!(registry.renew_lease_at(task.task_id, task.attempt_id, "worker-A", now));
+
+        let new_expiry = registry.tasks[&1].lease_expiry.unwrap();
+
+        assert!(new_expiry > old_expiry);
+        assert_eq!(new_expiry, now + LEASE_DURATION);
+    }
+
+    #[test]
+    fn reject_heartbeat_from_wrong_worker() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        assert!(!registry.renew_lease(1, 1, "worker-B"));
+    }
+
+    #[test]
+    fn reject_stale_attempt_heartbeat() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        assert!(!registry.renew_lease(1, 2, "worker-A"));
+    }
+
+    #[test]
+    fn reject_heartbeat_after_lease_expiry() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let expired_time = Instant::now() + Duration::from_secs(11);
+
+        assert!(!registry.renew_lease_at(1, 1, "worker-A", expired_time));
     }
 }
