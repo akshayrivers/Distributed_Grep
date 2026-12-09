@@ -8,9 +8,12 @@ use std::sync::{
 use tokio::{
     io::BufReader,
     net::{TcpListener, TcpStream},
+    time::{Duration, interval},
 };
 
-use coordinator::{Registry, TaskPoll, TaskProgress};
+use std::time::Instant;
+
+use coordinator::{Registry, TaskHealth, TaskPoll, TaskProgress};
 type SharedRegistry = Arc<Mutex<Registry>>;
 
 fn aggregate_results(output_locations: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
@@ -36,6 +39,34 @@ fn aggregate_results(output_locations: Vec<String>) -> Result<(), Box<dyn std::e
     println!("Aggregation complete: {} matches", results.len());
 
     Ok(())
+}
+
+async fn monitor_task_health(registry: SharedRegistry) {
+    let mut ticker = interval(Duration::from_secs(3));
+
+    loop {
+        ticker.tick().await;
+
+        let transitions = {
+            let mut registry = registry.lock().unwrap();
+
+            registry.detect_stalled_tasks_at(Instant::now())
+        };
+
+        for (task_id, health) in transitions {
+            match health {
+                TaskHealth::PotentiallyStalled => {
+                    eprintln!(
+                        "WARNING: Task {task_id} appears stalled. \
+                         Heartbeats are active, but progress has stopped."
+                    );
+                }
+                TaskHealth::Healthy => {
+                    println!("Task {task_id} has resumed progress.");
+                }
+            }
+        }
+    }
 }
 
 async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: SharedRegistry) {
@@ -254,6 +285,13 @@ async fn main() -> std::io::Result<()> {
     }
 
     let registry = Arc::new(Mutex::new(registry));
+
+    let monitor_registry = Arc::clone(&registry);
+
+    tokio::spawn(async move {
+        monitor_task_health(monitor_registry).await;
+    });
+
     let next_id = Arc::new(AtomicU64::new(1));
 
     let listener = TcpListener::bind("127.0.0.1:7878").await?;

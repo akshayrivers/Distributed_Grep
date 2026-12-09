@@ -5,12 +5,20 @@ use std::{
 };
 
 const LEASE_DURATION: Duration = Duration::from_secs(10);
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq)]
 enum TaskState {
     Pending,
     Running,
     Done,
+}
+
+// this is health persective of a task from the coordinator, not an inherent state for task
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskHealth {
+    Healthy,
+    PotentiallyStalled,
 }
 
 #[derive(Debug)]
@@ -40,6 +48,9 @@ pub struct TaskRecord {
     pub lease_expiry: Option<Instant>,
     pub output_location: Option<String>,
     pub progress: TaskProgress,
+    pub last_heartbeat_at: Option<Instant>,
+    pub last_progress_at: Option<Instant>,
+    pub health: TaskHealth,
 }
 
 pub struct Registry {
@@ -70,6 +81,9 @@ impl Registry {
                 lease_expiry: None,
                 output_location: None,
                 progress: TaskProgress::default(),
+                last_heartbeat_at: None,
+                last_progress_at: None,
+                health: TaskHealth::Healthy,
             },
         );
 
@@ -98,6 +112,9 @@ impl Registry {
         record.state = TaskState::Running;
         record.assigned_worker = Some(worker_id.to_string());
         record.lease_expiry = Some(now + LEASE_DURATION);
+        record.last_heartbeat_at = None;
+        record.last_progress_at = Some(now);
+        record.health = TaskHealth::Healthy;
 
         Ok(Some(record.task.clone()))
     }
@@ -115,7 +132,9 @@ impl Registry {
             record.state = TaskState::Done;
             record.assigned_worker = None;
             record.lease_expiry = None;
-
+            record.last_heartbeat_at = None;
+            record.last_progress_at = None;
+            record.health = TaskHealth::Healthy;
             return true;
         }
 
@@ -143,7 +162,9 @@ impl Registry {
         record.assigned_worker = None;
         record.lease_expiry = None;
         record.output_location = Some(output_location);
-
+        record.last_heartbeat_at = None;
+        record.last_progress_at = None;
+        record.health = TaskHealth::Healthy;
         true
     }
 
@@ -204,11 +225,62 @@ impl Registry {
             return false;
         }
 
+        let previous = record.progress;
+
+        // Reject progress counters moving backwards.
+        if progress.bytes_processed < previous.bytes_processed
+            || progress.lines_processed < previous.lines_processed
+            || progress.matches_found < previous.matches_found
+        {
+            return false;
+        }
+
+        // Update progress timestamp only when actual progress occurs.
+        if progress.bytes_processed > previous.bytes_processed
+            || progress.lines_processed > previous.lines_processed
+            || progress.matches_found > previous.matches_found
+        {
+            record.last_progress_at = Some(now);
+        }
+
         record.progress = progress;
+        record.last_heartbeat_at = Some(now);
+
+        // Heartbeats renew the lease even when progress is unchanged.
         record.lease_expiry = Some(now + LEASE_DURATION);
 
         true
     }
+
+    pub fn detect_stalled_tasks_at(&mut self, now: Instant) -> Vec<(u64, TaskHealth)> {
+        let mut changed_tasks = Vec::new();
+
+        for (task_id, record) in self.tasks.iter_mut() {
+            if record.state != TaskState::Running {
+                continue;
+            }
+
+            let Some(last_progress_at) = record.last_progress_at else {
+                continue;
+            };
+
+            let should_be_stalled = now.duration_since(last_progress_at) >= PROGRESS_TIMEOUT;
+
+            let new_health = if should_be_stalled {
+                TaskHealth::PotentiallyStalled
+            } else {
+                TaskHealth::Healthy
+            };
+
+            if record.health != new_health {
+                record.health = new_health;
+                changed_tasks.push((*task_id, new_health));
+            }
+        }
+
+        changed_tasks
+    }
+
     // Requeue a failed task
     pub fn fail_task(
         &mut self,
@@ -238,6 +310,9 @@ impl Registry {
         record.assigned_worker = None;
         record.lease_expiry = None;
         record.progress = TaskProgress::default();
+        record.last_heartbeat_at = None;
+        record.last_progress_at = None;
+        record.health = TaskHealth::Healthy;
         Ok(true)
     }
 
@@ -259,6 +334,9 @@ impl Registry {
                 record.assigned_worker = None;
                 record.lease_expiry = None;
                 record.progress = TaskProgress::default();
+                record.last_heartbeat_at = None;
+                record.last_progress_at = None;
+                record.health = TaskHealth::Healthy;
             }
         }
 
@@ -571,5 +649,241 @@ mod tests {
 
         assert_eq!(new_task.attempt_id, 2);
         assert_eq!(registry.tasks[&1].progress, TaskProgress::default());
+    }
+
+    #[test]
+    fn heartbeat_updates_last_heartbeat_timestamp() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let now = Instant::now() + Duration::from_secs(1);
+
+        let progress = TaskProgress {
+            bytes_processed: 1000,
+            lines_processed: 50,
+            matches_found: 5,
+        };
+
+        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, now));
+
+        let record = &registry.tasks[&1];
+
+        assert_eq!(record.last_heartbeat_at, Some(now));
+        assert_eq!(record.last_progress_at, Some(now));
+    }
+
+    #[test]
+    fn unchanged_progress_does_not_update_last_progress_timestamp() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let first_time = Instant::now() + Duration::from_secs(1);
+
+        let progress = TaskProgress {
+            bytes_processed: 1000,
+            lines_processed: 50,
+            matches_found: 5,
+        };
+
+        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, first_time));
+
+        let second_time = first_time + Duration::from_secs(3);
+
+        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, second_time));
+
+        let record = &registry.tasks[&1];
+
+        assert_eq!(record.last_heartbeat_at, Some(second_time));
+        assert_eq!(record.last_progress_at, Some(first_time));
+    }
+
+    #[test]
+    fn increased_progress_updates_last_progress_timestamp() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let first_time = Instant::now() + Duration::from_secs(1);
+
+        let first_progress = TaskProgress {
+            bytes_processed: 1000,
+            lines_processed: 50,
+            matches_found: 5,
+        };
+
+        assert!(registry.record_heartbeat_at(1, 1, "worker-A", first_progress, first_time));
+
+        let second_time = first_time + Duration::from_secs(3);
+
+        let second_progress = TaskProgress {
+            bytes_processed: 2000,
+            lines_processed: 50,
+            matches_found: 5,
+        };
+
+        assert!(registry.record_heartbeat_at(1, 1, "worker-A", second_progress, second_time));
+
+        let record = &registry.tasks[&1];
+
+        assert_eq!(record.last_heartbeat_at, Some(second_time));
+        assert_eq!(record.last_progress_at, Some(second_time));
+        assert_eq!(record.progress, second_progress);
+    }
+
+    #[test]
+    fn regressive_progress_is_rejected() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let first_time = Instant::now() + Duration::from_secs(1);
+
+        let first_progress = TaskProgress {
+            bytes_processed: 2000,
+            lines_processed: 100,
+            matches_found: 10,
+        };
+
+        assert!(registry.record_heartbeat_at(1, 1, "worker-A", first_progress, first_time));
+
+        let second_time = first_time + Duration::from_secs(3);
+
+        let regressive_progress = TaskProgress {
+            bytes_processed: 1000,
+            lines_processed: 50,
+            matches_found: 5,
+        };
+
+        assert!(!registry.record_heartbeat_at(1, 1, "worker-A", regressive_progress, second_time));
+
+        let record = &registry.tasks[&1];
+
+        assert_eq!(record.progress, first_progress);
+        assert_eq!(record.last_heartbeat_at, Some(first_time));
+        assert_eq!(record.last_progress_at, Some(first_time));
+    }
+
+    #[test]
+    fn unchanged_progress_still_renews_lease() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let first_time = Instant::now() + Duration::from_secs(1);
+
+        let progress = TaskProgress {
+            bytes_processed: 1000,
+            lines_processed: 50,
+            matches_found: 5,
+        };
+
+        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, first_time));
+
+        let second_time = first_time + Duration::from_secs(3);
+
+        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, second_time));
+
+        assert_eq!(
+            registry.tasks[&1].lease_expiry,
+            Some(second_time + LEASE_DURATION)
+        );
+    }
+
+    #[test]
+    fn task_becomes_stalled_after_progress_timeout() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let start = registry.tasks[&1].last_progress_at.unwrap();
+        let stalled_time = start + PROGRESS_TIMEOUT;
+
+        let changed = registry.detect_stalled_tasks_at(stalled_time);
+
+        assert_eq!(changed, vec![(1, TaskHealth::PotentiallyStalled)]);
+        assert_eq!(registry.tasks[&1].health, TaskHealth::PotentiallyStalled);
+    }
+
+    #[test]
+    fn stalled_task_returns_to_healthy_when_progress_resumes() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let start = registry.tasks[&1].last_progress_at.unwrap();
+
+        // Worker is alive but makes no progress.
+        let heartbeat_time = start + Duration::from_secs(9);
+
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            TaskProgress::default(),
+            heartbeat_time
+        ));
+
+        // Progress timeout reached, but lease is still valid.
+        let stalled_time = start + PROGRESS_TIMEOUT;
+
+        let changed = registry.detect_stalled_tasks_at(stalled_time);
+
+        assert_eq!(changed, vec![(1, TaskHealth::PotentiallyStalled)]);
+        assert_eq!(registry.tasks[&1].health, TaskHealth::PotentiallyStalled);
+
+        // Worker resumes making progress.
+        let resumed_time = start + Duration::from_secs(16);
+
+        let progress = TaskProgress {
+            bytes_processed: 1000,
+            lines_processed: 50,
+            matches_found: 5,
+        };
+
+        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, resumed_time));
+
+        let changed = registry.detect_stalled_tasks_at(resumed_time);
+
+        assert_eq!(changed, vec![(1, TaskHealth::Healthy)]);
+        assert_eq!(registry.tasks[&1].health, TaskHealth::Healthy);
+    }
+
+    #[test]
+    fn pending_tasks_are_not_marked_stalled() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        let future = Instant::now() + PROGRESS_TIMEOUT + Duration::from_secs(1);
+
+        let changed = registry.detect_stalled_tasks_at(future);
+
+        assert!(changed.is_empty());
+        assert_eq!(registry.tasks[&1].health, TaskHealth::Healthy);
+    }
+
+    #[test]
+    fn completed_tasks_are_not_marked_stalled() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        let task = registry.assign_task("worker-A").unwrap().unwrap();
+
+        assert!(registry.complete_task(task.task_id, task.attempt_id, "worker-A"));
+
+        let future = Instant::now() + PROGRESS_TIMEOUT + Duration::from_secs(1);
+
+        let changed = registry.detect_stalled_tasks_at(future);
+
+        assert!(changed.is_empty());
+        assert_eq!(registry.tasks[&1].health, TaskHealth::Healthy);
     }
 }

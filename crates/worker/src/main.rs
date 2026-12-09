@@ -155,8 +155,13 @@ async fn main() -> io::Result<()> {
                 break;
             }
 
-            _ => {
-                eprintln!("Unexpected coordinator response");
+            None => {
+                eprintln!("Coordinator closed the connection");
+                break;
+            }
+
+            Some(message) => {
+                eprintln!("Unexpected coordinator response: {message:?}");
                 break;
             }
         };
