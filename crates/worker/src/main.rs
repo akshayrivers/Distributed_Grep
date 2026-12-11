@@ -1,12 +1,11 @@
 use grep_engine::{MatchRecord, search_files_with_progress};
-use protocol::{CoordinatorMessage, Task, WorkerMessage};
+use protocol::{CoordinatorMessage, Task, TaskPhase, WorkerMessage};
 use std::{
-    error::Error,
     fs::{self, File},
-    io,
+    io::{self, BufWriter, Write},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -20,6 +19,9 @@ use tokio::{
 
 type SharedWriter = Arc<Mutex<OwnedWriteHalf>>;
 
+const PHASE_EXECUTING: u8 = 0;
+const PHASE_WRITING_OUTPUT: u8 = 1;
+
 // Shared progress state for a worker task.
 #[derive(Default)]
 struct Progress {
@@ -28,7 +30,7 @@ struct Progress {
     matches_found: AtomicU64,
 }
 
-fn save_results(task: &Task, records: &[MatchRecord]) -> Result<String, Box<dyn Error>> {
+fn save_results(task: &Task, records: &[MatchRecord]) -> io::Result<String> {
     fs::create_dir_all("output")?;
 
     let path = format!(
@@ -36,8 +38,66 @@ fn save_results(task: &Task, records: &[MatchRecord]) -> Result<String, Box<dyn 
         task.task_id, task.attempt_id
     );
 
-    let file = File::create(&path)?;
-    serde_json::to_writer_pretty(file, records)?;
+    let temp_path = format!("{path}.tmp");
+
+    let total_started = std::time::Instant::now();
+
+    println!(
+        "Task {}: starting serialization of {} records",
+        task.task_id,
+        records.len()
+    );
+
+    let write_result = (|| -> io::Result<()> {
+        let file = File::create(&temp_path)?;
+        let mut writer = BufWriter::new(file);
+
+        let serialization_started = std::time::Instant::now();
+
+        serde_json::to_writer_pretty(&mut writer, records)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+        let serialization_duration = serialization_started.elapsed();
+
+        println!(
+            "Task {}: serialization finished in {:?}",
+            task.task_id, serialization_duration
+        );
+
+        let flush_started = std::time::Instant::now();
+
+        writer.flush()?;
+
+        let bytes_written = writer.get_ref().metadata()?.len();
+
+        // Ensure file contents are synced before publishing.
+        writer.get_ref().sync_all()?;
+
+        let flush_duration = flush_started.elapsed();
+
+        drop(writer);
+
+        // Publish only after the complete JSON file is written.
+        fs::rename(&temp_path, &path)?;
+
+        println!(
+            "Task {}: output published | {} bytes | flush+sync: {:?}",
+            task.task_id, bytes_written, flush_duration
+        );
+
+        Ok(())
+    })();
+
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    println!(
+        "Task {}: total output time: {:?}",
+        task.task_id,
+        total_started.elapsed()
+    );
 
     Ok(path)
 }
@@ -53,6 +113,7 @@ async fn send_heartbeats(
     task_id: u64,
     attempt_id: u64,
     progress: Arc<Progress>,
+    phase: Arc<AtomicU8>,
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let mut interval = interval_at(
@@ -74,6 +135,10 @@ async fn send_heartbeats(
                     bytes_processed: progress.bytes_processed.load(Ordering::Relaxed),
                     lines_processed: progress.lines_processed.load(Ordering::Relaxed),
                     matches_found: progress.matches_found.load(Ordering::Relaxed),
+                    phase: match phase.load(Ordering::Relaxed) {
+                        PHASE_WRITING_OUTPUT => TaskPhase::WritingOutput,
+                        _ => TaskPhase::Executing,
+                    },
                 };
 
                 send_message(&writer, &heartbeat).await?;
@@ -171,6 +236,8 @@ async fn main() -> io::Result<()> {
         // Create shared progress state for this task.
         let progress = Arc::new(Progress::default());
 
+        let phase = Arc::new(AtomicU8::new(PHASE_EXECUTING));
+
         // Start heartbeats for this task.
         let (stop_tx, stop_rx) = oneshot::channel();
 
@@ -180,6 +247,7 @@ async fn main() -> io::Result<()> {
             task.task_id,
             task.attempt_id,
             Arc::clone(&progress),
+            Arc::clone(&phase),
             stop_rx,
         ));
 
@@ -234,7 +302,21 @@ async fn main() -> io::Result<()> {
             records.len()
         );
 
-        let output_location = match save_results(&task, &records) {
+        phase.store(PHASE_WRITING_OUTPUT, Ordering::Relaxed);
+
+        let task_for_output = task.clone();
+
+        let output_result =
+            match tokio::task::spawn_blocking(move || save_results(&task_for_output, &records))
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(io::Error::other(format!(
+                    "Output serialization task failed: {error}"
+                ))),
+            };
+
+        let output_location = match output_result {
             Ok(path) => path,
             Err(error) => {
                 stop_heartbeats(stop_tx, heartbeat_handle).await?;

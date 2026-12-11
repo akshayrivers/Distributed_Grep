@@ -1,4 +1,4 @@
-use protocol::Task;
+use protocol::{Task, TaskPhase};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -51,6 +51,7 @@ pub struct TaskRecord {
     pub last_heartbeat_at: Option<Instant>,
     pub last_progress_at: Option<Instant>,
     pub health: TaskHealth,
+    pub phase: TaskPhase,
 }
 
 pub struct Registry {
@@ -84,6 +85,7 @@ impl Registry {
                 last_heartbeat_at: None,
                 last_progress_at: None,
                 health: TaskHealth::Healthy,
+                phase: TaskPhase::Executing,
             },
         );
 
@@ -115,6 +117,7 @@ impl Registry {
         record.last_heartbeat_at = None;
         record.last_progress_at = Some(now);
         record.health = TaskHealth::Healthy;
+        record.phase = TaskPhase::Executing;
 
         Ok(Some(record.task.clone()))
     }
@@ -195,14 +198,23 @@ impl Registry {
 
         true
     }
+
     pub fn record_heartbeat(
         &mut self,
         task_id: u64,
         attempt_id: u64,
         worker_id: &str,
         progress: TaskProgress,
+        phase: TaskPhase,
     ) -> bool {
-        self.record_heartbeat_at(task_id, attempt_id, worker_id, progress, Instant::now())
+        self.record_heartbeat_at(
+            task_id,
+            attempt_id,
+            worker_id,
+            progress,
+            phase,
+            Instant::now(),
+        )
     }
 
     fn record_heartbeat_at(
@@ -211,6 +223,7 @@ impl Registry {
         attempt_id: u64,
         worker_id: &str,
         progress: TaskProgress,
+        phase: TaskPhase,
         now: Instant,
     ) -> bool {
         let Some(record) = self.tasks.get_mut(&task_id) else {
@@ -245,7 +258,7 @@ impl Registry {
 
         record.progress = progress;
         record.last_heartbeat_at = Some(now);
-
+        record.phase = phase;
         // Heartbeats renew the lease even when progress is unchanged.
         record.lease_expiry = Some(now + LEASE_DURATION);
 
@@ -257,6 +270,14 @@ impl Registry {
 
         for (task_id, record) in self.tasks.iter_mut() {
             if record.state != TaskState::Running {
+                continue;
+            }
+
+            if record.phase == TaskPhase::WritingOutput {
+                if record.health != TaskHealth::Healthy {
+                    record.health = TaskHealth::Healthy;
+                    changed_tasks.push((*task_id, TaskHealth::Healthy));
+                }
                 continue;
             }
 
@@ -313,6 +334,7 @@ impl Registry {
         record.last_heartbeat_at = None;
         record.last_progress_at = None;
         record.health = TaskHealth::Healthy;
+        record.phase = TaskPhase::Executing;
         Ok(true)
     }
 
@@ -337,6 +359,7 @@ impl Registry {
                 record.last_heartbeat_at = None;
                 record.last_progress_at = None;
                 record.health = TaskHealth::Healthy;
+                record.phase = TaskPhase::Executing;
             }
         }
 
@@ -600,7 +623,13 @@ mod tests {
             matches_found: 5,
         };
 
-        assert!(registry.record_heartbeat(task.task_id, task.attempt_id, "worker-A", progress,));
+        assert!(registry.record_heartbeat(
+            task.task_id,
+            task.attempt_id,
+            "worker-A",
+            progress,
+            TaskPhase::Executing,
+        ));
 
         let record = &registry.tasks[&1];
 
@@ -620,7 +649,7 @@ mod tests {
             matches_found: 5,
         };
 
-        assert!(!registry.record_heartbeat(1, 1, "worker-B", progress,));
+        assert!(!registry.record_heartbeat(1, 1, "worker-B", progress, TaskPhase::Executing));
 
         assert_eq!(registry.tasks[&1].progress, TaskProgress::default());
     }
@@ -637,7 +666,13 @@ mod tests {
             matches_found: 10,
         };
 
-        assert!(registry.record_heartbeat(task.task_id, task.attempt_id, "worker-A", progress,));
+        assert!(registry.record_heartbeat(
+            task.task_id,
+            task.attempt_id,
+            "worker-A",
+            progress,
+            TaskPhase::Executing,
+        ));
 
         assert!(
             registry
@@ -666,12 +701,68 @@ mod tests {
             matches_found: 5,
         };
 
-        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, now));
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            progress,
+            TaskPhase::Executing,
+            now
+        ));
 
         let record = &registry.tasks[&1];
 
         assert_eq!(record.last_heartbeat_at, Some(now));
         assert_eq!(record.last_progress_at, Some(now));
+    }
+
+    #[test]
+    fn valid_heartbeat_updates_task_phase() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let now = Instant::now() + Duration::from_secs(1);
+
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            TaskProgress::default(),
+            TaskPhase::WritingOutput,
+            now,
+        ));
+
+        assert_eq!(registry.tasks[&1].phase, TaskPhase::WritingOutput);
+    }
+
+    #[test]
+    fn writing_output_tasks_are_not_marked_stalled() {
+        let mut registry = Registry::new();
+        registry.add_task(create_task()).unwrap();
+
+        registry.assign_task("worker-A").unwrap();
+
+        let start = registry.tasks[&1].last_progress_at.unwrap();
+
+        let heartbeat_time = start + Duration::from_secs(5);
+
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            TaskProgress::default(),
+            TaskPhase::WritingOutput,
+            heartbeat_time,
+        ));
+
+        let detection_time = start + PROGRESS_TIMEOUT + Duration::from_secs(1);
+
+        let changed = registry.detect_stalled_tasks_at(detection_time);
+
+        assert!(changed.is_empty());
+        assert_eq!(registry.tasks[&1].health, TaskHealth::Healthy);
     }
 
     #[test]
@@ -689,11 +780,25 @@ mod tests {
             matches_found: 5,
         };
 
-        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, first_time));
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            progress,
+            TaskPhase::Executing,
+            first_time
+        ));
 
         let second_time = first_time + Duration::from_secs(3);
 
-        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, second_time));
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            progress,
+            TaskPhase::Executing,
+            second_time
+        ));
 
         let record = &registry.tasks[&1];
 
@@ -716,7 +821,14 @@ mod tests {
             matches_found: 5,
         };
 
-        assert!(registry.record_heartbeat_at(1, 1, "worker-A", first_progress, first_time));
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            first_progress,
+            TaskPhase::Executing,
+            first_time
+        ));
 
         let second_time = first_time + Duration::from_secs(3);
 
@@ -726,7 +838,14 @@ mod tests {
             matches_found: 5,
         };
 
-        assert!(registry.record_heartbeat_at(1, 1, "worker-A", second_progress, second_time));
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            second_progress,
+            TaskPhase::Executing,
+            second_time
+        ));
 
         let record = &registry.tasks[&1];
 
@@ -750,7 +869,14 @@ mod tests {
             matches_found: 10,
         };
 
-        assert!(registry.record_heartbeat_at(1, 1, "worker-A", first_progress, first_time));
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            first_progress,
+            TaskPhase::Executing,
+            first_time
+        ));
 
         let second_time = first_time + Duration::from_secs(3);
 
@@ -760,7 +886,14 @@ mod tests {
             matches_found: 5,
         };
 
-        assert!(!registry.record_heartbeat_at(1, 1, "worker-A", regressive_progress, second_time));
+        assert!(!registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            regressive_progress,
+            TaskPhase::Executing,
+            second_time
+        ));
 
         let record = &registry.tasks[&1];
 
@@ -784,11 +917,25 @@ mod tests {
             matches_found: 5,
         };
 
-        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, first_time));
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            progress,
+            TaskPhase::Executing,
+            first_time
+        ));
 
         let second_time = first_time + Duration::from_secs(3);
 
-        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, second_time));
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            progress,
+            TaskPhase::Executing,
+            second_time
+        ));
 
         assert_eq!(
             registry.tasks[&1].lease_expiry,
@@ -829,6 +976,7 @@ mod tests {
             1,
             "worker-A",
             TaskProgress::default(),
+            TaskPhase::Executing,
             heartbeat_time
         ));
 
@@ -849,7 +997,14 @@ mod tests {
             matches_found: 5,
         };
 
-        assert!(registry.record_heartbeat_at(1, 1, "worker-A", progress, resumed_time));
+        assert!(registry.record_heartbeat_at(
+            1,
+            1,
+            "worker-A",
+            progress,
+            TaskPhase::Executing,
+            resumed_time
+        ));
 
         let changed = registry.detect_stalled_tasks_at(resumed_time);
 

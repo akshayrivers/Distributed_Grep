@@ -219,6 +219,7 @@ async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: Sha
                 bytes_processed,
                 lines_processed,
                 matches_found,
+                phase,
             } => {
                 if message_worker_id != worker_id {
                     eprintln!("Heartbeat rejected: worker ID mismatch");
@@ -233,7 +234,7 @@ async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: Sha
 
                 let accepted = {
                     let mut registry = registry.lock().unwrap();
-                    registry.record_heartbeat(task_id, attempt_id, &worker_id, progress)
+                    registry.record_heartbeat(task_id, attempt_id, &worker_id, progress, phase)
                 };
 
                 if accepted {

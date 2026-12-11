@@ -7,6 +7,13 @@ pub struct Task {
     pub files: Vec<String>,
     pub pattern: String,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TaskPhase {
+    Executing,
+    WritingOutput,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum WorkerMessage {
     RegisterWorker,
@@ -32,6 +39,7 @@ pub enum WorkerMessage {
         bytes_processed: u64,
         lines_processed: u64,
         matches_found: u64,
+        phase: TaskPhase,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -125,6 +133,7 @@ mod tests {
                 bytes_processed: 5,
                 lines_processed: 1,
                 matches_found: 1,
+                phase: TaskPhase::Executing,
             },
         ];
 
