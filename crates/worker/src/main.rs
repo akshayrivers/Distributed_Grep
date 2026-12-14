@@ -1,8 +1,8 @@
-use grep_engine::{MatchRecord, search_files_with_progress};
+use grep_engine::{BinaryMatchWriter, search_files_streaming};
 use protocol::{CoordinatorMessage, Task, TaskPhase, WorkerMessage};
 use std::{
     fs::{self, File},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter},
     sync::{
         Arc,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -21,6 +21,7 @@ type SharedWriter = Arc<Mutex<OwnedWriteHalf>>;
 
 const PHASE_EXECUTING: u8 = 0;
 const PHASE_WRITING_OUTPUT: u8 = 1;
+const OUTPUT_BUFFER_SIZE: usize = 64 * 1024;
 
 // Shared progress state for a worker task.
 #[derive(Default)]
@@ -30,76 +31,80 @@ struct Progress {
     matches_found: AtomicU64,
 }
 
-fn save_results(task: &Task, records: &[MatchRecord]) -> io::Result<String> {
+fn execute_and_write_task(
+    task: &Task,
+    progress: &Progress,
+    phase: &AtomicU8,
+) -> io::Result<(String, u64)> {
     fs::create_dir_all("output")?;
 
     let path = format!(
-        "output/task-{}-attempt-{}.json",
+        "output/task-{}-attempt-{}.bin",
         task.task_id, task.attempt_id
     );
-
     let temp_path = format!("{path}.tmp");
-
     let total_started = std::time::Instant::now();
 
-    println!(
-        "Task {}: starting serialization of {} records",
-        task.task_id,
-        records.len()
-    );
+    let mut files = task.files.clone();
+    files.sort();
 
-    let write_result = (|| -> io::Result<()> {
+    let write_result = (|| -> io::Result<u64> {
         let file = File::create(&temp_path)?;
-        let mut writer = BufWriter::new(file);
+        let buf_writer = BufWriter::with_capacity(OUTPUT_BUFFER_SIZE, file);
+        let mut match_writer = BinaryMatchWriter::new(buf_writer)?;
 
-        let serialization_started = std::time::Instant::now();
+        let search_started = std::time::Instant::now();
+        let mut matches_written = 0u64;
 
-        serde_json::to_writer_pretty(&mut writer, records)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        search_files_streaming(
+            &files,
+            &task.pattern,
+            |filename, line_number, line| {
+                matches_written += 1;
+                match_writer.write_match(filename, line_number, line)
+            },
+            |bytes, lines, matches| {
+                progress.bytes_processed.store(bytes, Ordering::Relaxed);
+                progress.lines_processed.store(lines, Ordering::Relaxed);
+                progress.matches_found.store(matches, Ordering::Relaxed);
+            },
+        )?;
 
-        let serialization_duration = serialization_started.elapsed();
-
-        println!(
-            "Task {}: serialization finished in {:?}",
-            task.task_id, serialization_duration
-        );
+        let search_duration = search_started.elapsed();
+        phase.store(PHASE_WRITING_OUTPUT, Ordering::Relaxed);
 
         let flush_started = std::time::Instant::now();
-
-        writer.flush()?;
-
-        let bytes_written = writer.get_ref().metadata()?.len();
-
-        // Ensure file contents are synced before publishing.
-        writer.get_ref().sync_all()?;
-
+        let buf_writer = match_writer.finish()?;
+        let bytes_written = buf_writer.get_ref().metadata()?.len();
+        // Ensure file contents are synced before atomic publish.
+        buf_writer.get_ref().sync_all()?;
         let flush_duration = flush_started.elapsed();
 
-        drop(writer);
-
-        // Publish only after the complete JSON file is written.
+        drop(buf_writer);
         fs::rename(&temp_path, &path)?;
 
         println!(
-            "Task {}: output published | {} bytes | flush+sync: {:?}",
-            task.task_id, bytes_written, flush_duration
+            "Task {}: streamed {} matches | {} bytes | search+encode: {:?} | flush+sync: {:?}",
+            task.task_id, matches_written, bytes_written, search_duration, flush_duration
         );
 
-        Ok(())
+        Ok(matches_written)
     })();
 
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(error);
+    match write_result {
+        Ok(matches_written) => {
+            println!(
+                "Task {}: total execution+output time: {:?}",
+                task.task_id,
+                total_started.elapsed()
+            );
+            Ok((path, matches_written))
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            Err(error)
+        }
     }
-
-    println!(
-        "Task {}: total output time: {:?}",
-        task.task_id,
-        total_started.elapsed()
-    );
-
-    Ok(path)
 }
 
 async fn send_message(writer: &SharedWriter, message: &WorkerMessage) -> io::Result<()> {
@@ -257,29 +262,24 @@ async fn main() -> io::Result<()> {
             tokio::time::sleep(Duration::from_secs(delay_secs)).await;
         }
 
-        // Run synchronous grep work outside the async runtime.
-        let files = task.files.clone();
-        let pattern = task.pattern.clone();
-        let search_progress = Arc::clone(&progress);
+        // Run streaming grep + grouped binary encoding outside the async runtime.
+        let task_for_exec = task.clone();
+        let exec_progress = Arc::clone(&progress);
+        let exec_phase = Arc::clone(&phase);
 
-        let search_result = tokio::task::spawn_blocking(move || {
-            search_files_with_progress(&files, &pattern, |bytes, lines, matches| {
-                search_progress
-                    .bytes_processed
-                    .store(bytes, Ordering::Relaxed);
-                search_progress
-                    .lines_processed
-                    .store(lines, Ordering::Relaxed);
-                search_progress
-                    .matches_found
-                    .store(matches, Ordering::Relaxed);
-            })
+        let exec_result = match tokio::task::spawn_blocking(move || {
+            execute_and_write_task(&task_for_exec, &exec_progress, &exec_phase)
         })
         .await
-        .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+        {
+            Ok(result) => result,
+            Err(error) => Err(io::Error::other(format!(
+                "Task execution panicked or was cancelled: {error}"
+            ))),
+        };
 
-        let records = match search_result {
-            Ok(records) => records,
+        let (output_location, matches_written) = match exec_result {
+            Ok(result) => result,
             Err(error) => {
                 stop_heartbeats(stop_tx, heartbeat_handle).await?;
 
@@ -297,44 +297,9 @@ async fn main() -> io::Result<()> {
         };
 
         println!(
-            "Task {} found {} matching lines",
-            task.task_id,
-            records.len()
+            "Task {} found {} matching lines; saved to {output_location}",
+            task.task_id, matches_written
         );
-
-        phase.store(PHASE_WRITING_OUTPUT, Ordering::Relaxed);
-
-        let task_for_output = task.clone();
-
-        let output_result =
-            match tokio::task::spawn_blocking(move || save_results(&task_for_output, &records))
-                .await
-            {
-                Ok(result) => result,
-                Err(error) => Err(io::Error::other(format!(
-                    "Output serialization task failed: {error}"
-                ))),
-            };
-
-        let output_location = match output_result {
-            Ok(path) => path,
-            Err(error) => {
-                stop_heartbeats(stop_tx, heartbeat_handle).await?;
-
-                let failure = WorkerMessage::TaskFailed {
-                    task_id: task.task_id,
-                    worker_id: worker_id.clone(),
-                    attempt_id: task.attempt_id,
-                    reason: error.to_string(),
-                };
-
-                send_message(&writer, &failure).await?;
-                eprintln!("Could not save results: {error}");
-                continue;
-            }
-        };
-
-        println!("Saved results to {output_location}");
 
         // Stop heartbeats before reporting completion.
         stop_heartbeats(stop_tx, heartbeat_handle).await?;

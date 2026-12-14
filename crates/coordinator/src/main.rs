@@ -1,6 +1,8 @@
-use grep_engine::{MatchRecord, reduce_results};
+use grep_engine::merge_intermediate_files;
 use protocol::*;
 use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -16,27 +18,71 @@ use std::time::Instant;
 use coordinator::{Registry, TaskHealth, TaskPoll, TaskProgress};
 type SharedRegistry = Arc<Mutex<Registry>>;
 
-fn aggregate_results(output_locations: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let mut partitions: Vec<Vec<MatchRecord>> = Vec::new();
+const AGGREGATION_BUFFER_SIZE: usize = 64 * 1024;
 
-    for location in output_locations {
-        let file = File::open(location)?;
-        let records: Vec<MatchRecord> = serde_json::from_reader(file)?;
-        partitions.push(records);
+fn write_aggregated_json<P: AsRef<Path>>(
+    output_locations: &[P],
+    final_path: &Path,
+) -> io::Result<(u64, u64)> {
+    if let Some(parent) = final_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
 
-    let results = reduce_results(partitions);
+    let temp_path = final_path.with_extension("json.tmp");
 
-    fs::create_dir_all("output")?;
+    let write_result = (|| -> io::Result<(u64, u64)> {
+        let file = File::create(&temp_path)?;
+        let mut writer = BufWriter::with_capacity(AGGREGATION_BUFFER_SIZE, file);
 
-    let temp_path = "output/final.json.tmp";
-    let final_path = "output/final.json";
+        writer.write_all(b"[")?;
+        let mut first = true;
 
-    let json = serde_json::to_vec_pretty(&results)?;
-    fs::write(temp_path, json)?;
-    fs::rename(temp_path, final_path)?;
+        let total_matches = merge_intermediate_files(output_locations, |record| {
+            if first {
+                writer.write_all(b"\n")?;
+                first = false;
+            } else {
+                writer.write_all(b",\n")?;
+            }
 
-    println!("Aggregation complete: {} matches", results.len());
+            serde_json::to_writer(&mut writer, record)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })?;
+
+        if !first {
+            writer.write_all(b"\n")?;
+        }
+        writer.write_all(b"]\n")?;
+
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        let bytes_written = writer.get_ref().metadata()?.len();
+        drop(writer);
+
+        fs::rename(&temp_path, final_path)?;
+        Ok((total_matches, bytes_written))
+    })();
+
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+
+    write_result
+}
+
+fn aggregate_results(output_locations: Vec<String>) -> io::Result<()> {
+    let started = Instant::now();
+    let final_path = Path::new("output/final.json");
+
+    let (total_matches, bytes_written) = write_aggregated_json(&output_locations, final_path)?;
+
+    println!(
+        "Aggregation complete: {total_matches} matches | {bytes_written} bytes | {:?}",
+        started.elapsed()
+    );
 
     Ok(())
 }
@@ -183,8 +229,10 @@ async fn handle_worker(stream: TcpStream, next_id: Arc<AtomicU64>, registry: Sha
                 };
 
                 if let Some(outputs) = snapshot {
-                    if let Err(error) = aggregate_results(outputs) {
-                        eprintln!("Aggregation failed: {error}");
+                    match tokio::task::spawn_blocking(move || aggregate_results(outputs)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => eprintln!("Aggregation failed: {error}"),
+                        Err(error) => eprintln!("Aggregation task failed: {error}"),
                     }
                 }
             }
@@ -309,5 +357,71 @@ async fn main() -> std::io::Result<()> {
         tokio::spawn(async move {
             handle_worker(stream, next_id, registry).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use grep_engine::{BinaryMatchWriter, MatchRecord};
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn streaming_aggregation_produces_valid_sorted_json() {
+        let p1 = NamedTempFile::new().unwrap();
+        let p2 = NamedTempFile::new().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_path = out_dir.path().join("final.json");
+
+        {
+            let mut w = BinaryMatchWriter::new(File::create(p1.path()).unwrap()).unwrap();
+            w.write_match("b.txt", 3, "b3").unwrap();
+            w.finish().unwrap();
+        }
+        {
+            let mut w = BinaryMatchWriter::new(File::create(p2.path()).unwrap()).unwrap();
+            w.write_match("a.txt", 1, "a1").unwrap();
+            w.finish().unwrap();
+        }
+
+        let (count, _) = write_aggregated_json(&[p1.path(), p2.path()], &out_path).unwrap();
+        assert_eq!(count, 2);
+
+        let parsed: Vec<MatchRecord> =
+            serde_json::from_reader(File::open(&out_path).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                MatchRecord {
+                    filename: "a.txt".into(),
+                    line_number: 1,
+                    line: "a1".into(),
+                },
+                MatchRecord {
+                    filename: "b.txt".into(),
+                    line_number: 3,
+                    line: "b3".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn streaming_aggregation_handles_zero_matches() {
+        let p1 = NamedTempFile::new().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_path = out_dir.path().join("final.json");
+
+        {
+            let w = BinaryMatchWriter::new(File::create(p1.path()).unwrap()).unwrap();
+            w.finish().unwrap();
+        }
+
+        let (count, _) = write_aggregated_json(&[p1.path()], &out_path).unwrap();
+        assert_eq!(count, 0);
+
+        let parsed: Vec<MatchRecord> =
+            serde_json::from_reader(File::open(&out_path).unwrap()).unwrap();
+        assert!(parsed.is_empty());
     }
 }
