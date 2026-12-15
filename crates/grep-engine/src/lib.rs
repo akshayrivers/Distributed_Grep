@@ -1,10 +1,13 @@
 pub mod intermediate;
 
-pub use intermediate::{BinaryMatchReader, BinaryMatchWriter, merge_intermediate_files};
+pub use intermediate::{
+    BinaryMatchReader, BinaryMatchWriter, MergePartition, merge_intermediate_files,
+    merge_intermediate_partitions,
+};
 
 use regex::Regex;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const INPUT_BUFFER_SIZE: usize = 64 * 1024;
@@ -47,6 +50,52 @@ pub fn search_file(path: impl AsRef<Path>, regex: &Regex) -> io::Result<Vec<Matc
     Ok(results)
 }
 
+fn scan_reader_range<R, FMatch, FProgress>(
+    mut reader: R,
+    filename: &str,
+    regex: &Regex,
+    mut pos: u64,
+    end_offset: u64,
+    bytes_processed: &mut u64,
+    lines_processed: &mut u64,
+    matches_found: &mut u64,
+    on_match: &mut FMatch,
+    on_progress: &mut FProgress,
+) -> io::Result<u64>
+where
+    R: BufRead,
+    FMatch: FnMut(&str, usize, &str) -> io::Result<()>,
+    FProgress: FnMut(u64, u64, u64),
+{
+    let mut line = String::new();
+    let mut local_lines = 0u64;
+
+    while pos < end_offset {
+        line.clear();
+
+        let bytes_read = reader.read_line(&mut line)?;
+        if bytes_read == 0 {
+            break;
+        }
+
+        pos += bytes_read as u64;
+        *bytes_processed += bytes_read as u64;
+        *lines_processed += 1;
+        local_lines += 1;
+
+        let content = line.trim_end_matches(['\r', '\n']);
+
+        if regex.is_match(content) {
+            *matches_found += 1;
+            on_match(filename, local_lines as usize, content)?;
+        }
+
+        on_progress(*bytes_processed, *lines_processed, *matches_found);
+    }
+
+    Ok(local_lines)
+}
+
 fn search_file_streaming<FMatch, FProgress>(
     path: impl AsRef<Path>,
     regex: &Regex,
@@ -61,36 +110,86 @@ where
     FProgress: FnMut(u64, u64, u64),
 {
     let file = File::open(&path)?;
-    let mut reader = BufReader::with_capacity(INPUT_BUFFER_SIZE, file);
-
+    let reader = BufReader::with_capacity(INPUT_BUFFER_SIZE, file);
     let filename = path.as_ref().display().to_string();
-    let mut line = String::new();
-    let mut line_number = 0;
 
-    loop {
-        line.clear();
-
-        let bytes_read = reader.read_line(&mut line)?;
-
-        if bytes_read == 0 {
-            break;
-        }
-
-        *bytes_processed += bytes_read as u64;
-        *lines_processed += 1;
-        line_number += 1;
-
-        let content = line.trim_end_matches(['\r', '\n']);
-
-        if regex.is_match(content) {
-            *matches_found += 1;
-            on_match(&filename, line_number, content)?;
-        }
-
-        on_progress(*bytes_processed, *lines_processed, *matches_found);
-    }
+    scan_reader_range(
+        reader,
+        &filename,
+        regex,
+        0,
+        u64::MAX,
+        bytes_processed,
+        lines_processed,
+        matches_found,
+        on_match,
+        on_progress,
+    )?;
 
     Ok(())
+}
+
+/// Stream matches for lines whose first byte falls in `[start_offset, end_offset)`.
+/// Emits chunk-local line numbers (`1..=lines_scanned`) and returns total `lines_scanned`.
+pub fn search_file_range_streaming<FMatch, FProgress>(
+    path: impl AsRef<Path>,
+    pattern: &str,
+    start_offset: u64,
+    end_offset: u64,
+    mut on_match: FMatch,
+    mut on_progress: FProgress,
+) -> io::Result<u64>
+where
+    FMatch: FnMut(&str, usize, &str) -> io::Result<()>,
+    FProgress: FnMut(u64, u64, u64),
+{
+    let regex = Regex::new(pattern).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+    if start_offset >= end_offset {
+        return Ok(0);
+    }
+
+    let mut file = File::open(&path)?;
+    let mut pos = start_offset;
+    let mut bytes_processed = 0u64;
+
+    let reader = if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset - 1))?;
+        let mut prev = [0u8; 1];
+        file.read_exact(&mut prev)?;
+
+        let mut reader = BufReader::with_capacity(INPUT_BUFFER_SIZE, file);
+
+        // If byte before start_offset isn't '\n', start_offset is inside a line owned by the
+        // previous chunk; skip raw bytes until '\n' so we also land on a valid UTF-8 boundary.
+        if prev[0] != b'\n' {
+            let mut skip_buf = Vec::new();
+            let skipped = reader.read_until(b'\n', &mut skip_buf)?;
+            pos += skipped as u64;
+            bytes_processed += skipped as u64;
+        }
+
+        reader
+    } else {
+        BufReader::with_capacity(INPUT_BUFFER_SIZE, file)
+    };
+
+    let filename = path.as_ref().display().to_string();
+    let mut lines_processed = 0u64;
+    let mut matches_found = 0u64;
+
+    scan_reader_range(
+        reader,
+        &filename,
+        &regex,
+        pos,
+        end_offset,
+        &mut bytes_processed,
+        &mut lines_processed,
+        &mut matches_found,
+        &mut on_match,
+        &mut on_progress,
+    )
 }
 
 // Search multiple files sequentially
@@ -99,12 +198,13 @@ pub fn search_files<P: AsRef<Path>>(paths: &[P], pattern: &str) -> io::Result<Ve
 }
 
 // Stream matches across multiple files without buffering all results in memory.
+// Returns total lines scanned across all input files.
 pub fn search_files_streaming<P, FMatch, FProgress>(
     paths: &[P],
     pattern: &str,
     mut on_match: FMatch,
     mut on_progress: FProgress,
-) -> io::Result<()>
+) -> io::Result<u64>
 where
     P: AsRef<Path>,
     FMatch: FnMut(&str, usize, &str) -> io::Result<()>,
@@ -128,7 +228,7 @@ where
         )?;
     }
 
-    Ok(())
+    Ok(lines_processed)
 }
 
 // New API with progress reporting.
@@ -495,5 +595,91 @@ mod tests {
         .unwrap();
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn byte_range_chunks_match_sequential_across_arbitrary_splits() {
+        let mut file = NamedTempFile::new().unwrap();
+        // Mix ASCII, CRLF, multi-byte UTF-8 emojis, non-matching lines, and no trailing newline.
+        write!(
+            file,
+            "match alpha 🦀\r\nskip line\nmatch beta 🚀✨\nno hit\nmatch final line"
+        )
+        .unwrap();
+
+        let path = file.path().to_path_buf();
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        let expected = search_files(&[&path], "match").unwrap();
+
+        // Test every possible chunk size from 1 byte (splits mid-UTF8, mid-CRLF, mid-line) up to file_len.
+        for chunk_size in [1u64, 2, 3, 5, 7, 13, 32, file_len] {
+            let mut offset = 0u64;
+            let mut base_line = 0usize;
+            let mut actual = Vec::new();
+
+            while offset < file_len {
+                let end = (offset + chunk_size).min(file_len);
+                let lines_scanned = search_file_range_streaming(
+                    &path,
+                    "match",
+                    offset,
+                    end,
+                    |filename, local_line, line| {
+                        actual.push(MatchRecord {
+                            filename: filename.to_string(),
+                            line_number: base_line + local_line,
+                            line: line.to_string(),
+                        });
+                        Ok(())
+                    },
+                    |_, _, _| {},
+                )
+                .unwrap();
+
+                base_line += lines_scanned as usize;
+                offset = end;
+            }
+
+            assert_eq!(actual, expected, "mismatch for chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn merge_intermediate_partitions_applies_line_offsets() {
+        let p1 = NamedTempFile::new().unwrap();
+        let p2 = NamedTempFile::new().unwrap();
+
+        {
+            let mut w = BinaryMatchWriter::new(File::create(p1.path()).unwrap()).unwrap();
+            w.write_match("large.txt", 1, "first chunk match").unwrap();
+            w.finish().unwrap();
+        }
+        {
+            let mut w = BinaryMatchWriter::new(File::create(p2.path()).unwrap()).unwrap();
+            w.write_match("large.txt", 2, "second chunk match").unwrap();
+            w.finish().unwrap();
+        }
+
+        let partitions = [
+            MergePartition {
+                path: p1.path(),
+                line_offset: 0,
+            },
+            MergePartition {
+                path: p2.path(),
+                line_offset: 100,
+            },
+        ];
+
+        let mut merged = Vec::new();
+        let count = merge_intermediate_partitions(&partitions, |r| {
+            merged.push(r.clone());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(count, 2);
+        assert_eq!(merged[0].line_number, 1);
+        assert_eq!(merged[1].line_number, 102);
     }
 }

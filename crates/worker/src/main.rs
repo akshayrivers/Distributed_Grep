@@ -1,4 +1,4 @@
-use grep_engine::{BinaryMatchWriter, search_files_streaming};
+use grep_engine::{BinaryMatchWriter, search_file_range_streaming, search_files_streaming};
 use protocol::{CoordinatorMessage, Task, TaskPhase, WorkerMessage};
 use std::{
     fs::{self, File},
@@ -35,7 +35,7 @@ fn execute_and_write_task(
     task: &Task,
     progress: &Progress,
     phase: &AtomicU8,
-) -> io::Result<(String, u64)> {
+) -> io::Result<(String, u64, u64)> {
     fs::create_dir_all("output")?;
 
     let path = format!(
@@ -48,7 +48,7 @@ fn execute_and_write_task(
     let mut files = task.files.clone();
     files.sort();
 
-    let write_result = (|| -> io::Result<u64> {
+    let write_result = (|| -> io::Result<(u64, u64)> {
         let file = File::create(&temp_path)?;
         let buf_writer = BufWriter::with_capacity(OUTPUT_BUFFER_SIZE, file);
         let mut match_writer = BinaryMatchWriter::new(buf_writer)?;
@@ -56,19 +56,43 @@ fn execute_and_write_task(
         let search_started = std::time::Instant::now();
         let mut matches_written = 0u64;
 
-        search_files_streaming(
-            &files,
-            &task.pattern,
-            |filename, line_number, line| {
-                matches_written += 1;
-                match_writer.write_match(filename, line_number, line)
-            },
-            |bytes, lines, matches| {
-                progress.bytes_processed.store(bytes, Ordering::Relaxed);
-                progress.lines_processed.store(lines, Ordering::Relaxed);
-                progress.matches_found.store(matches, Ordering::Relaxed);
-            },
-        )?;
+        let on_progress = |bytes, lines, matches| {
+            progress.bytes_processed.store(bytes, Ordering::Relaxed);
+            progress.lines_processed.store(lines, Ordering::Relaxed);
+            progress.matches_found.store(matches, Ordering::Relaxed);
+        };
+
+        let lines_scanned = match task.byte_range {
+            Some(range) => {
+                if files.len() != 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Byte-range task must specify exactly one file",
+                    ));
+                }
+
+                search_file_range_streaming(
+                    &files[0],
+                    &task.pattern,
+                    range.start,
+                    range.end,
+                    |filename, line_number, line| {
+                        matches_written += 1;
+                        match_writer.write_match(filename, line_number, line)
+                    },
+                    on_progress,
+                )?
+            }
+            None => search_files_streaming(
+                &files,
+                &task.pattern,
+                |filename, line_number, line| {
+                    matches_written += 1;
+                    match_writer.write_match(filename, line_number, line)
+                },
+                on_progress,
+            )?,
+        };
 
         let search_duration = search_started.elapsed();
         phase.store(PHASE_WRITING_OUTPUT, Ordering::Relaxed);
@@ -84,21 +108,26 @@ fn execute_and_write_task(
         fs::rename(&temp_path, &path)?;
 
         println!(
-            "Task {}: streamed {} matches | {} bytes | search+encode: {:?} | flush+sync: {:?}",
-            task.task_id, matches_written, bytes_written, search_duration, flush_duration
+            "Task {}: streamed {} matches ({} lines) | {} bytes | search+encode: {:?} | flush+sync: {:?}",
+            task.task_id,
+            matches_written,
+            lines_scanned,
+            bytes_written,
+            search_duration,
+            flush_duration
         );
 
-        Ok(matches_written)
+        Ok((matches_written, lines_scanned))
     })();
 
     match write_result {
-        Ok(matches_written) => {
+        Ok((matches_written, lines_scanned)) => {
             println!(
                 "Task {}: total execution+output time: {:?}",
                 task.task_id,
                 total_started.elapsed()
             );
-            Ok((path, matches_written))
+            Ok((path, matches_written, lines_scanned))
         }
         Err(error) => {
             let _ = fs::remove_file(&temp_path);
@@ -278,7 +307,7 @@ async fn main() -> io::Result<()> {
             ))),
         };
 
-        let (output_location, matches_written) = match exec_result {
+        let (output_location, matches_written, lines_scanned) = match exec_result {
             Ok(result) => result,
             Err(error) => {
                 stop_heartbeats(stop_tx, heartbeat_handle).await?;
@@ -309,6 +338,7 @@ async fn main() -> io::Result<()> {
             worker_id: worker_id.clone(),
             attempt_id: task.attempt_id,
             output_location,
+            lines_scanned,
         };
 
         send_message(&writer, &completion).await?;

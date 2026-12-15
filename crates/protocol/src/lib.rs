@@ -1,11 +1,19 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Task {
     pub task_id: u64,
     pub attempt_id: u64,
     pub files: Vec<String>,
     pub pattern: String,
+    #[serde(default)]
+    pub byte_range: Option<ByteRange>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,6 +33,8 @@ pub enum WorkerMessage {
         worker_id: String,
         attempt_id: u64,
         output_location: String,
+        #[serde(default)]
+        lines_scanned: u64,
     },
     TaskFailed {
         task_id: u64,
@@ -99,6 +109,10 @@ mod tests {
             attempt_id: 2,
             files: vec!["a.txt".into(), "b.txt".into()],
             pattern: "hello".into(),
+            byte_range: Some(ByteRange {
+                start: 0,
+                end: 1024,
+            }),
         };
 
         let json = serde_json::to_string(&task).unwrap();
@@ -118,7 +132,8 @@ mod tests {
                 task_id: 1,
                 worker_id: "worker-1".into(),
                 attempt_id: 2,
-                output_location: "output/1.txt".into(),
+                output_location: "output/1.bin".into(),
+                lines_scanned: 42,
             },
             WorkerMessage::TaskFailed {
                 task_id: 1,
@@ -152,6 +167,7 @@ mod tests {
             attempt_id: 1,
             files: vec!["a.txt".into()],
             pattern: "hello".into(),
+            byte_range: None,
         };
 
         let messages = vec![

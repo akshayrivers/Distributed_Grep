@@ -1,4 +1,4 @@
-use protocol::{Task, TaskPhase};
+use protocol::{ByteRange, Task, TaskPhase};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -41,12 +41,22 @@ pub struct TaskProgress {
     pub matches_found: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedPartition {
+    pub task_id: u64,
+    pub files: Vec<String>,
+    pub byte_range: Option<ByteRange>,
+    pub output_location: String,
+    pub lines_scanned: u64,
+}
+
 pub struct TaskRecord {
     pub task: Task,
     state: TaskState,
     pub assigned_worker: Option<String>,
     pub lease_expiry: Option<Instant>,
     pub output_location: Option<String>,
+    pub lines_scanned: u64,
     pub progress: TaskProgress,
     pub last_heartbeat_at: Option<Instant>,
     pub last_progress_at: Option<Instant>,
@@ -81,6 +91,7 @@ impl Registry {
                 assigned_worker: None,
                 lease_expiry: None,
                 output_location: None,
+                lines_scanned: 0,
                 progress: TaskProgress::default(),
                 last_heartbeat_at: None,
                 last_progress_at: None,
@@ -149,6 +160,7 @@ impl Registry {
         attempt_id: u64,
         worker_id: &str,
         output_location: String,
+        lines_scanned: u64,
     ) -> bool {
         let Some(record) = self.tasks.get_mut(&task_id) else {
             return false;
@@ -165,6 +177,7 @@ impl Registry {
         record.assigned_worker = None;
         record.lease_expiry = None;
         record.output_location = Some(output_location);
+        record.lines_scanned = lines_scanned;
         record.last_heartbeat_at = None;
         record.last_progress_at = None;
         record.health = TaskHealth::Healthy;
@@ -338,9 +351,15 @@ impl Registry {
         Ok(true)
     }
 
+    pub fn requeue_expired_tasks(&mut self) -> Result<Vec<u64>, RegistryError> {
+        self.requeue_expired_tasks_at(Instant::now())
+    }
+
     // Separate clock input makes lease expiry testable without sleeping
-    fn requeue_expired_tasks_at(&mut self, now: Instant) -> Result<(), RegistryError> {
-        for record in self.tasks.values_mut() {
+    fn requeue_expired_tasks_at(&mut self, now: Instant) -> Result<Vec<u64>, RegistryError> {
+        let mut requeued = Vec::new();
+
+        for (task_id, record) in self.tasks.iter_mut() {
             let expired = record.state == TaskState::Running
                 && record.lease_expiry.is_some_and(|expiry| expiry <= now);
 
@@ -360,12 +379,14 @@ impl Registry {
                 record.last_progress_at = None;
                 record.health = TaskHealth::Healthy;
                 record.phase = TaskPhase::Executing;
+                requeued.push(*task_id);
             }
         }
 
-        Ok(())
+        Ok(requeued)
     }
-    pub fn aggregation_snapshot(&self) -> Option<Vec<String>> {
+
+    pub fn aggregation_snapshot(&self) -> Option<Vec<CompletedPartition>> {
         if self.tasks.is_empty() || self.tasks.values().any(|r| r.state != TaskState::Done) {
             return None;
         }
@@ -373,12 +394,29 @@ impl Registry {
         let mut outputs: Vec<_> = self
             .tasks
             .iter()
-            .map(|(id, record)| Some((*id, record.output_location.clone()?)))
+            .map(|(id, record)| {
+                Some(CompletedPartition {
+                    task_id: *id,
+                    files: record.task.files.clone(),
+                    byte_range: record.task.byte_range,
+                    output_location: record.output_location.clone()?,
+                    lines_scanned: record.lines_scanned,
+                })
+            })
             .collect::<Option<Vec<_>>>()?;
 
-        outputs.sort_by_key(|(id, _)| *id);
+        outputs.sort_by(|a, b| {
+            a.files
+                .cmp(&b.files)
+                .then_with(|| {
+                    a.byte_range
+                        .map_or(0, |r| r.start)
+                        .cmp(&b.byte_range.map_or(0, |r| r.start))
+                })
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        });
 
-        Some(outputs.into_iter().map(|(_, path)| path).collect())
+        Some(outputs)
     }
     pub fn poll_task(&mut self, worker_id: &str) -> Result<TaskPoll, RegistryError> {
         if let Some(task) = self.assign_task(worker_id)? {
@@ -407,6 +445,7 @@ mod tests {
             attempt_id: 1,
             files: vec!["data/input.txt".into()],
             pattern: "hello".into(),
+            byte_range: None,
         }
     }
 

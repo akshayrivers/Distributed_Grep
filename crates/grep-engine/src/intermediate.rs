@@ -123,7 +123,12 @@ impl<W: Write> BinaryMatchWriter<W> {
 
     /// Write a single match record. Within a contiguous file block, `line_number`
     /// must be strictly increasing so delta encoding remains lossless and compact.
-    pub fn write_match(&mut self, filename: &str, line_number: usize, line: &str) -> io::Result<()> {
+    pub fn write_match(
+        &mut self,
+        filename: &str,
+        line_number: usize,
+        line: &str,
+    ) -> io::Result<()> {
         if self.finished {
             return Err(io::Error::other("Cannot write after finish()"));
         }
@@ -338,29 +343,55 @@ impl PartialOrd for MergeEntry {
     }
 }
 
-/// Stream-merge sorted intermediate binary files into deterministic `(filename, line_number)` order
-/// using a k-way min-heap with O(K) memory.
-pub fn merge_intermediate_files<P, F>(paths: &[P], mut on_record: F) -> io::Result<u64>
+/// Input partition for k-way merging, with an optional `line_offset`
+/// added to every decoded `line_number` (used when aggregating byte-range chunks).
+pub struct MergePartition<P: AsRef<Path>> {
+    pub path: P,
+    pub line_offset: usize,
+}
+
+fn read_next_with_offset(
+    reader: &mut BinaryMatchReader<BufReader<File>>,
+    line_offset: usize,
+    out: &mut MatchRecord,
+) -> io::Result<bool> {
+    if !reader.read_into(out)? {
+        return Ok(false);
+    }
+
+    out.line_number = out
+        .line_number
+        .checked_add(line_offset)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Line number offset overflow"))?;
+    Ok(true)
+}
+
+/// Stream-merge sorted intermediate binary partitions into deterministic `(filename, line_number)`
+/// order using a k-way min-heap with O(K) memory, applying per-partition line offsets on the fly.
+pub fn merge_intermediate_partitions<P, F>(
+    partitions: &[MergePartition<P>],
+    mut on_record: F,
+) -> io::Result<u64>
 where
     P: AsRef<Path>,
     F: FnMut(&MatchRecord) -> io::Result<()>,
 {
-    let mut readers = Vec::with_capacity(paths.len());
-    let mut heap = BinaryHeap::with_capacity(paths.len());
+    let mut readers = Vec::with_capacity(partitions.len());
+    let mut heap = BinaryHeap::with_capacity(partitions.len());
 
-    for (partition_idx, path) in paths.iter().enumerate() {
-        let file = File::open(path)?;
+    for (partition_idx, partition) in partitions.iter().enumerate() {
+        let file = File::open(&partition.path)?;
         let mut reader = BinaryMatchReader::new(BufReader::with_capacity(IO_BUFFER_SIZE, file))?;
         let mut record = MatchRecord::default();
 
-        if reader.read_into(&mut record)? {
+        if read_next_with_offset(&mut reader, partition.line_offset, &mut record)? {
             heap.push(MergeEntry {
                 record,
                 partition_idx,
             });
         }
 
-        readers.push(reader);
+        readers.push((reader, partition.line_offset));
     }
 
     let mut total_matches = 0u64;
@@ -369,10 +400,29 @@ where
         on_record(&entry.record)?;
         total_matches += 1;
 
-        if readers[entry.partition_idx].read_into(&mut entry.record)? {
+        let (reader, line_offset) = &mut readers[entry.partition_idx];
+        if read_next_with_offset(reader, *line_offset, &mut entry.record)? {
             heap.push(entry);
         }
     }
 
     Ok(total_matches)
+}
+
+/// Stream-merge sorted intermediate binary files (with zero line offsets) into deterministic
+/// `(filename, line_number)` order using a k-way min-heap with O(K) memory.
+pub fn merge_intermediate_files<P, F>(paths: &[P], on_record: F) -> io::Result<u64>
+where
+    P: AsRef<Path>,
+    F: FnMut(&MatchRecord) -> io::Result<()>,
+{
+    let partitions: Vec<MergePartition<&P>> = paths
+        .iter()
+        .map(|path| MergePartition {
+            path,
+            line_offset: 0,
+        })
+        .collect();
+
+    merge_intermediate_partitions(&partitions, on_record)
 }
